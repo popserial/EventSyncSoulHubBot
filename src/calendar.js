@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import Database from 'better-sqlite3'
 import { extractEvent, messageLinks, telegram, telegramProfile } from './integrations.js'
 import { moscowDay, dayStart, shiftDay, timeLabel } from './time.js'
 import { bindingCommand, bindingReply, groupTarget, groupThread, isAdmin, supergroupLink } from './bindings.js'
@@ -8,7 +8,7 @@ import { isAnnouncementCandidate } from './announcement-filter.js'
 
 export function openCalendar(path = 'data/calendar.sqlite') {
   mkdirSync(dirname(path), { recursive: true })
-  const db = new DatabaseSync(path)
+  const db = new Database(path)
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;

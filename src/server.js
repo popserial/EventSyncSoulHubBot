@@ -42,7 +42,7 @@ const downloadSignature = (id, expires) => createHmac('sha256', downloadSecret).
 
 const files = {
   '/': ['text/html; charset=utf-8', 'index.html'],
-  '/app.js': ['text/javascript; charset=utf-8', 'app.js'],
+  '/mini-app.js': ['text/javascript; charset=utf-8', 'mini-app.js'],
   '/style.css': ['text/css; charset=utf-8', 'style.css'],
 }
 const assets = new Map(Object.entries(files).map(([path, [type, name]]) =>
