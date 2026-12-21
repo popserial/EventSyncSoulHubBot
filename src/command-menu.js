@@ -7,7 +7,7 @@ const groupCommands = [
 ]
 const privateCommands = [
   { command: 'addevent', description: 'Добавить встречу' },
-  { command: 'parse', description: 'Проверить разбор анонса' },
+  { command: 'parse', description: 'Разобрать анонс и добавить встречу' },
   { command: 'skip', description: 'Пропустить поле черновика' },
   { command: 'publish', description: 'Опубликовать готовый черновик' },
   { command: 'cancel', description: 'Отменить текущее действие' },

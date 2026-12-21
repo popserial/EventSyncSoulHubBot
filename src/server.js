@@ -197,7 +197,7 @@ createServer((request, response) => {
   void poll(db, config, {
     onPrivateMessage: (message, featured) => manualReply(db, config, message, featured),
     async sendPrivateReply(message, reply) {
-      await sendManualReply(message, reply, config)
+      await sendManualReply(message, reply, config, db)
       if (reply.showCommands) {
         void menuSync.then(() => enablePrivateMenu(db, message.from.id))
           .catch(error => console.error('Меню команд в личке: ' + error.message))

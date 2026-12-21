@@ -6,7 +6,7 @@ async function showIds() {
   const bot = await telegram('getMe', {})
   const command = '/ids@' + bot.username
   const updates = await telegram('getUpdates', {
-    limit: 100, timeout: 0, allowed_updates: ['message', 'edited_message'],
+    limit: 100, timeout: 0, allowed_updates: ['message', 'edited_message', 'callback_query'],
   })
   const userIds = new Set()
   const topics = new Map()

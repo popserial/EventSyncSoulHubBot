@@ -1,4 +1,6 @@
+import { randomBytes } from 'node:crypto'
 import { getEvent, saveEvent } from './calendar.js'
+import { isAdmin, supergroupLink } from './bindings.js'
 import { extractEvent, formatLabels, messageLinks, safeLink, telegram, telegramProfile } from './integrations.js'
 import { dayStart, moscowDay, timeLabel } from './time.js'
 
@@ -57,7 +59,7 @@ const saveDraft = (db, id, step, detail) => db.prepare('INSERT OR REPLACE INTO d
   .run(id, step, JSON.stringify(detail))
 const clearDraft = (db, id) => db.prepare('DELETE FROM drafts WHERE user_id=?').run(id)
 const startAt = draft => Date.parse(draft.date + 'T' + draft.time + ':00+03:00')
-const parsePrompt = 'Перешлите один анонс с текстом или подписью к фото. Можно также вставить текст. Результат получите здесь. /cancel — отменить проверку.'
+const parsePrompt = 'Перешлите один анонс или вставьте его текст. После разбора вы сможете добавить предстоящие встречи в календарь. /cancel — отменить.'
 const adminCommand = /^\/(addevent|parse|publish|cancel|skip)$/
 const parseRequested = (db, id) => db.prepare('SELECT 1 FROM parse_requests WHERE user_id=?').get(id)
 const commandText = message => message.forward_origin ? '' : message.text?.trim() || ''
@@ -70,7 +72,7 @@ export function manualReply(db, config, message, featured = false) {
   const allowed = config.manualUsers.has(id)
   if (/^\/start(?:\s|$)/.test(input)) {
     return { text: allowed
-      ? 'Добавить встречу вручную — /addevent. Проверить разбор анонса — /parse.'
+      ? 'Добавить встречу вручную — /addevent. Разобрать и добавить анонс — /parse.'
       : 'Бот может присылать вам напоминания. Выберите время напоминания в календаре.',
     showCommands: allowed }
   }
@@ -105,7 +107,10 @@ export function manualReply(db, config, message, featured = false) {
       text: 'Проверяю анонс через Groq.',
       preview: {
         text, links: JSON.stringify(links), posted_at: (origin?.date ?? message.date) * 1000,
-        author, authorLink: telegramProfile(profile?.username),
+        author, username: profile?.username, authorLink: telegramProfile(profile?.username),
+        authorId: origin?.sender_user?.id, anonymousAdmin: origin?.sender_chat?.id === config.chat,
+        source: origin?.type === 'channel' && origin.chat && origin.message_id
+          ? supergroupLink(origin.chat) + '/' + origin.message_id : null,
       },
     }
   }
@@ -152,7 +157,7 @@ export function manualReply(db, config, message, featured = false) {
   ].filter(Boolean).join('\n') }
 }
 
-export async function sendManualReply(message, reply, config) {
+export async function sendManualReply(message, reply, config, db) {
   const params = { chat_id: message.chat.id, text: reply.text }
   if (reply.eventId) {
     params.reply_markup = { inline_keyboard: [[{
@@ -160,12 +165,12 @@ export async function sendManualReply(message, reply, config) {
     }]] }
   }
   await telegram('sendMessage', params)
-  if (reply.preview) await sendParseResults(message.chat.id, reply.preview)
+  if (reply.preview) await sendParseResults(db, config, message.chat.id, reply.preview)
 }
 
-async function sendParseResults(chatId, preview) {
-  const send = text => telegram('sendMessage', {
-    chat_id: chatId, text, link_preview_options: { is_disabled: true },
+async function sendParseResults(db, config, chatId, preview) {
+  const send = (text, reply_markup) => telegram('sendMessage', {
+    chat_id: chatId, text, reply_markup, link_preview_options: { is_disabled: true },
   })
   let events
   try {
@@ -187,15 +192,47 @@ async function sendParseResults(chatId, preview) {
     text += '\nАвтор анонса: ' + [preview.author, preview.authorLink].filter(Boolean).join(' · ')
   }
   for (const event of events) {
-    const entry = eventLines(event).join('\n')
-    if (text.length + entry.length > 3900) {
-      await send(text)
-      text = entry
-    } else {
-      text += '\n\n' + entry
+    for (const [index, line] of eventLines(event).entries()) {
+      if (text.length + line.length > 3900) {
+        await send(text)
+        text = line
+      } else {
+        text += (index === 0 ? '\n\n' : '\n') + line
+      }
     }
   }
-  await send(text + '\n\nРезультат проверки показан только в этом чате.')
+  const now = Date.now()
+  db.prepare('DELETE FROM parse_previews WHERE expires_at<=?').run(now)
+  const upcoming = events.filter(event => event.startsAt > now)
+  if (!upcoming.length) {
+    await send(text + (events.length ? '\n\nВсе встречи уже начались.' : '\n\nПроверьте, указаны ли дата и время.'))
+    return
+  }
+  let featured = preview.anonymousAdmin
+  if (preview.authorId) {
+    try {
+      const author = await telegram('getChatMember', { chat_id: config.chat, user_id: preview.authorId })
+      featured = isAdmin(author.status)
+    } catch (error) {
+      console.error('Проверка автора анонса: ' + error.message)
+    }
+  }
+  const original = {
+    text: preview.text, author: preview.author || 'Автор не указан', username: preview.username,
+    authorLink: preview.authorLink, source: preview.source, featured,
+  }
+  const token = randomBytes(16).toString('hex')
+  db.prepare('INSERT INTO parse_previews VALUES (?, ?, ?, ?)')
+    .run(token, chatId, now + 86_400_000, JSON.stringify({ events: upcoming, original }))
+  const prompt = '\n\nПредстоящих встреч для добавления: ' + upcoming.length + '. Подтвердите в течение суток.'
+  if (text.length + prompt.length > 4096) {
+    await send(text)
+    text = ''
+  }
+  await send((text + prompt).trim(), { inline_keyboard: [
+    [{ text: 'Добавить в календарь', callback_data: 'parse:add:' + token }],
+    [{ text: 'Отмена', callback_data: 'parse:cancel:' + token }],
+  ] })
 }
 
 const dateLabel = timestamp => moscowDay(new Date(timestamp)) + ' ' + timeLabel(timestamp) + ' МСК'

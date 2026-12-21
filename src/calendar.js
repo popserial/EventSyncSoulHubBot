@@ -25,6 +25,9 @@ export function openCalendar(path = 'data/calendar.sqlite') {
     CREATE INDEX IF NOT EXISTS events_by_source ON events(source_id);
     CREATE TABLE IF NOT EXISTS drafts (user_id INTEGER PRIMARY KEY, step INTEGER NOT NULL, detail TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS parse_requests (user_id INTEGER PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS parse_previews (
+      token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at INTEGER NOT NULL, detail TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS reminders (
       user_id INTEGER NOT NULL, event_id INTEGER NOT NULL REFERENCES events(id),
       minutes INTEGER NOT NULL, run_at INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
@@ -115,7 +118,7 @@ export async function poll(db, config, { onPrivateMessage, sendPrivateReply }) {
   while (true) {
     try {
       const updates = await telegram('getUpdates', {
-        offset, timeout: 30, allowed_updates: ['message', 'edited_message'],
+        offset, timeout: 30, allowed_updates: ['message', 'edited_message', 'callback_query'],
       }, 40_000)
       for (const update of updates) {
         const topicCommand = bindingCommand(update.message, config)
@@ -132,13 +135,18 @@ export async function poll(db, config, { onPrivateMessage, sendPrivateReply }) {
         }
         let reply
         let topicReply
+        let decision
         transaction(db, () => {
+          if (update.callback_query) decision = decidePreview(db, config, update.callback_query)
           if (topicCommand) topicReply = bindingReply(db, config, update.message, topicCommand)
           else ingestUpdate(db, update, config)
           if (privateMessage) reply = onPrivateMessage(privateMessage, featured)
           db.prepare("INSERT OR REPLACE INTO state VALUES ('offset', ?)").run(update.update_id + 1)
         })
         offset = update.update_id + 1
+        if (decision) {
+          await showDecision(config, update.callback_query, decision).catch(error => report('Кнопки разбора', error))
+        }
         if (reply) {
           const delivery = sendPrivateReply(privateMessage, reply).catch(error => report('Ответ в личке', error))
           // Keep dialog prompts in order, while letting Groq previews run without blocking polling.
@@ -156,6 +164,62 @@ export async function poll(db, config, { onPrivateMessage, sendPrivateReply }) {
       await pause(Math.max(3000, (error.retryAfter || 0) * 1000))
     }
   }
+}
+
+// Called in the same transaction as the Telegram offset. A preview is consumed exactly once.
+function decidePreview(db, config, query) {
+  const action = /^parse:(add|cancel):([a-f0-9]{32})$/.exec(query.data ?? '')
+  if (!action) return
+  const userId = query.from.id
+  if (!config.manualUsers.has(userId) || query.message?.chat.type !== 'private'
+      || query.message.chat.id !== userId) return { alert: 'У вас нет доступа к этой кнопке.' }
+  const row = db.prepare('DELETE FROM parse_previews WHERE token=? AND user_id=? RETURNING detail, expires_at')
+    .get(action[2], userId)
+  if (!row) return { alert: 'Кнопка уже использована или устарела.' }
+  if (action[1] === 'cancel') return { text: 'Добавление отменено.' }
+  if (row.expires_at <= Date.now()) return { text: 'Время подтверждения истекло. Повторите /parse.' }
+
+  const { events, original } = JSON.parse(row.detail)
+  const ids = []
+  let duplicates = 0
+  const now = Date.now()
+  for (const event of events) {
+    if (event.startsAt <= now) continue
+    const existing = listEvents(db, event.startsAt, event.startsAt + 1).find(item =>
+      !ids.includes(item.id) && sameAnnouncement(item, original.text, event))
+    if (existing) {
+      duplicates++
+      ids.push(existing.id)
+    } else {
+      ids.push(saveEvent(db, { ...event, ...original, imported: true }))
+    }
+  }
+  if (!ids.length) return { text: 'Все встречи из анонса уже начались.' }
+  const summary = ['Добавлено в календарь: ' + (ids.length - duplicates) + '.']
+  if (duplicates) summary.push('Уже в календаре: ' + duplicates + '.')
+  if (events.length > ids.length) summary.push('Уже начались: ' + (events.length - ids.length) + '.')
+  return { text: summary.join(' '), ids }
+}
+
+function sameAnnouncement(item, text, event) {
+  return item.text?.trim() === text.trim() || Boolean(event.link && event.link === item.link
+    && event.title.toLowerCase() === item.title.toLowerCase())
+}
+
+async function showDecision(config, query, decision) {
+  await telegram('answerCallbackQuery', {
+    callback_query_id: query.id, text: decision.alert ?? decision.text, show_alert: Boolean(decision.alert),
+  }).catch(error => report('Ответ на нажатие', error))
+  if (decision.alert) return
+  const singleId = decision.ids?.length === 1 ? decision.ids[0] : null
+  const keyboard = decision.ids ? [[{
+    text: singleId ? 'Открыть встречу' : 'Открыть календарь',
+    url: config.mini.href + (singleId ? '?startapp=event_' + singleId : ''),
+  }]] : []
+  await telegram('editMessageText', {
+    chat_id: query.message.chat.id, message_id: query.message.message_id,
+    text: decision.text, reply_markup: { inline_keyboard: keyboard },
+  })
 }
 
 async function processAnnouncement(db, config) {
@@ -202,8 +266,12 @@ export function applyOccurrences(db, job, extracted, featured) {
     const previous = sameTime.find(row => row.title === entry.title)
       ?? (sameTime.length === 1 ? sameTime[0] : null)
       ?? (rows.length === 1 && extracted.length === 1 ? rows[0] : null)
+    // The automatic queue may finish after a user confirmed the same forwarded post.
+    const imported = !previous && listEvents(db, entry.startsAt, entry.startsAt + 1)
+      .find(item => item.imported && sameAnnouncement(item, job.text, entry))
+    if (imported) db.prepare('UPDATE events SET source_id=? WHERE id=?').run(job.id, imported.id)
     const id = saveEvent(db, {
-      ...entry, id: previous?.id, featured, text: job.text, author: job.author,
+      ...entry, id: previous?.id ?? imported?.id, featured, text: job.text, author: job.author,
       username: job.username, authorLink: telegramProfile(job.username), source: job.source,
     }, job.id)
     kept.add(id)
