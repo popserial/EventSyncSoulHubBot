@@ -23,6 +23,7 @@ export function openCalendar(path = 'data/calendar.sqlite') {
       detail TEXT NOT NULL, hidden INTEGER NOT NULL DEFAULT 0, withdrawn INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS events_by_source ON events(source_id);
+    CREATE TABLE IF NOT EXISTS pending_links (source_id INTEGER PRIMARY KEY, link TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS drafts (user_id INTEGER PRIMARY KEY, step INTEGER NOT NULL, detail TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS parse_requests (user_id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS parse_previews (
@@ -78,6 +79,33 @@ export function hideEvent(db, id) {
   })
 }
 
+function handleMeetingReply(db, message, thread, links) {
+  const sourceId = message.reply_to_message?.message_id
+  if (!sourceId || sourceId === thread || links.length !== 1) return false
+  const [link] = links
+  const { hostname, pathname, protocol } = new URL(link)
+  if (protocol !== 'https:' || !(
+    (/^(?:[\w-]+\.)*zoom\.us$/.test(hostname) && /^\/(?:j|my|w|s)\/[^/]+/.test(pathname))
+    || (hostname === 'meet.google.com' && /^\/[a-z]{3}-[a-z]{4}-[a-z]{3}\/?$/i.test(pathname))
+    || (/^telemost\.yandex\.(ru|com)$/.test(hostname) && /^\/j\/\d+/.test(pathname))
+    || (/^(?:[\w-]+\.)+ktalk\.ru$/.test(hostname) && pathname.length > 1)
+  )) return false
+  const job = db.prepare('SELECT author_id,run_at FROM jobs WHERE id=? AND thread_id=?').get(sourceId, thread)
+  if (!job || !job.author_id || message.sender_chat || message.from?.id !== job.author_id) return false
+  const rows = db.prepare('SELECT detail,hidden FROM events WHERE source_id=? AND withdrawn=0').all(sourceId)
+  if (rows.length === 0 && job.run_at !== null) {
+    // The reply may arrive while Groq is processing the original post.
+    db.prepare('INSERT OR IGNORE INTO pending_links VALUES (?, ?)').run(sourceId, link)
+  } else if (rows.length === 1 && !rows[0].hidden) {
+    const event = JSON.parse(rows[0].detail)
+    if (!event.link && event.startsAt > Date.now()) {
+      saveEvent(db, { ...event, link, linkFromReply: true })
+      console.log('Добавлена ссылка из ответа к встрече ' + event.id)
+    }
+  }
+  return true
+}
+
 export function ingestUpdate(db, update, config) {
   const message = update.message ?? update.edited_message
   if (!message) return
@@ -92,11 +120,15 @@ export function ingestUpdate(db, update, config) {
   const content = message.text ?? message.caption ?? ''
   const existing = db.prepare('SELECT 1 FROM jobs WHERE id=?').get(message.message_id)
   if (/^\s*\/[a-z]/i.test(content)) return
+  const links = messageLinks(content, message.entities ?? message.caption_entities)
   if (!existing) {
     const cutoff = db.prepare("SELECT value FROM state WHERE key='announcement_start'").get()?.value
-    if ((cutoff !== undefined && message.date < cutoff) || !isAnnouncementCandidate(content)) return
+    if (cutoff !== undefined && message.date < cutoff) return
+    if (!isAnnouncementCandidate(content)) {
+      handleMeetingReply(db, message, thread, links)
+      return
+    }
   }
-  const links = messageLinks(content, message.entities ?? message.caption_entities)
   const source = supergroupLink(message.chat) + (thread > 1 ? '/' + thread : '') + '/' + message.message_id
   const author = [message.from?.first_name, message.from?.last_name].filter(Boolean).join(' ')
   db.prepare(`INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
@@ -258,6 +290,7 @@ async function processAnnouncement(db, config) {
 }
 
 export function applyOccurrences(db, job, extracted, featured) {
+  const pending = db.prepare('DELETE FROM pending_links WHERE source_id=? RETURNING link').get(job.id)
   const rows = db.prepare('SELECT id, starts_at, withdrawn, detail FROM events WHERE source_id=?')
     .all(job.id).map(row => ({ ...row, title: JSON.parse(row.detail).title }))
   const kept = new Set()
@@ -270,8 +303,12 @@ export function applyOccurrences(db, job, extracted, featured) {
     const imported = !previous && listEvents(db, entry.startsAt, entry.startsAt + 1)
       .find(item => item.imported && sameAnnouncement(item, job.text, entry))
     if (imported) db.prepare('UPDATE events SET source_id=? WHERE id=?').run(job.id, imported.id)
+    const prior = previous && JSON.parse(previous.detail)
+    const replyLink = extracted.length === 1 && !entry.link && entry.startsAt > Date.now()
+      && (pending?.link || (prior?.linkFromReply && prior.startsAt === entry.startsAt && prior.link))
     const id = saveEvent(db, {
-      ...entry, id: previous?.id ?? imported?.id, featured, text: job.text, author: job.author,
+      ...entry, ...(replyLink ? { link: replyLink, linkFromReply: true } : {}),
+      id: previous?.id ?? imported?.id, featured, text: job.text, author: job.author,
       username: job.username, authorLink: telegramProfile(job.username), source: job.source,
     }, job.id)
     kept.add(id)

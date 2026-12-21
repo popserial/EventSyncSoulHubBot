@@ -6,7 +6,7 @@ import { formatLabels, safeLink, telegram, telegramUser } from './integrations.j
 import { dayStart, moscowDay, shiftDay } from './time.js'
 import { manualReply, sendManualReply } from './manual.js'
 import { enablePrivateMenu, syncCommandMenus } from './command-menu.js'
-import { initializeBindings, isAdmin } from './bindings.js'
+import { initializeBindings, calendarAccess } from './bindings.js'
 
 const port = Number(process.env.PORT || 3000)
 const env = process.env
@@ -65,9 +65,7 @@ async function member(request) {
   if (!user) return null
   if (config.miniAppUsers.size && !config.miniAppUsers.has(user.id)) return null
   const result = await telegram('getChatMember', { chat_id: config.chat, user_id: user.id })
-  const administrator = isAdmin(result.status)
-  if (!administrator && result.status !== 'member' && !result.is_member) return null
-  return { user, isAdmin: administrator }
+  return calendarAccess(user, result, config)
 }
 
 function calendarFile(event) {
@@ -148,7 +146,7 @@ async function route(request, response) {
   }
   const access = await member(request)
   if (!access) return fail(response, 403, 'Этот Telegram-аккаунт не имеет доступа к календарю.')
-  const { user, isAdmin } = access
+  const { user, canDelete } = access
   if (path === '/api/events' && request.method === 'GET') {
     const today = moscowDay()
     const events = listEvents(db, dayStart(shiftDay(today, -30)), Number.MAX_SAFE_INTEGER)
@@ -156,7 +154,7 @@ async function route(request, response) {
       const event = events.find(item => item.id === row.event_id)
       if (event) event.reminder = row.minutes
     }
-    return reply(response, 200, { today, events, isAdmin })
+    return reply(response, 200, { today, events, isAdmin: canDelete })
   }
   if (!eventRoute) return fail(response, 405, 'Метод недоступен.')
   const [, id, action, minutes] = eventRoute
@@ -178,7 +176,7 @@ async function route(request, response) {
     return reply(response, 200, { minutes: null })
   }
   if (!action && request.method === 'DELETE') {
-    if (!isAdmin) return fail(response, 403, 'Удалять встречи могут администраторы группы.')
+    if (!canDelete) return fail(response, 403, 'У вас нет права удалять встречи.')
     hideEvent(db, event.id)
     return reply(response, 200, {})
   }

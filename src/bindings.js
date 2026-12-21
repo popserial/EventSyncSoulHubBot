@@ -7,6 +7,12 @@ export const groupTarget = (chatId, thread) => ({
 })
 export const isAdmin = status => ['creator', 'administrator'].includes(status)
 
+export function calendarAccess(user, member, config) {
+  const administrator = isAdmin(member.status)
+  if (!administrator && member.status !== 'member' && !member.is_member) return null
+  return { user, canDelete: administrator || config.manualUsers.has(user.id) }
+}
+
 export function initializeBindings(db, config) {
   if (db.prepare("SELECT 1 FROM state WHERE key='topics_initialized'").get()) return
   if (config.announcements) {
