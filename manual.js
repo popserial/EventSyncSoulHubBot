@@ -1,0 +1,217 @@
+import { getEvent, saveEvent } from './calendar.js'
+import { extractEvent, formatLabels, messageLinks, safeLink, telegram, telegramProfile } from './integrations.js'
+import { dayStart, moscowDay, timeLabel } from './time.js'
+
+const optional = value => value === '/skip'
+const limited = (max, fallback) => value => optional(value) && fallback !== undefined
+  ? fallback : value && value.length <= max ? value : undefined
+
+const originalQuestions = [
+  { key: 'title', prompt: 'Как называется встреча? До 160 символов.', parse: limited(160) },
+  {
+    key: 'date', prompt: 'Укажите дату в формате ДД.ММ.ГГГГ, например 20.12.2026.',
+    parse(value) {
+      const match = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(value)
+      if (!match) return
+      const date = [match[3], match[2], match[1]].join('-')
+      const timestamp = dayStart(date)
+      if (Number.isFinite(timestamp) && moscowDay(new Date(timestamp)) === date && date >= moscowDay()) return date
+    },
+  },
+  {
+    key: 'time', prompt: 'Во сколько начнётся встреча? Укажите ЧЧ:ММ по Москве.',
+    parse: value => /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : undefined,
+  },
+  { key: 'where', prompt: 'Где пройдёт встреча? Например, Zoom. /skip — оставить «онлайн».', parse: limited(120, 'онлайн') },
+  { key: 'terms', prompt: 'Какие условия участия? Например, «Донат по желанию». /skip — пропустить.', parse: limited(200, '') },
+  {
+    key: 'link', prompt: 'Пришлите ссылку на вход или запись. /skip — пропустить.',
+    parse: value => optional(value) ? null : value.length <= 1000 ? safeLink(value) ?? undefined : undefined,
+  },
+  {
+    key: 'durationMinutes', prompt: 'Сколько минут длится встреча? /skip — пропустить.',
+    parse: value => optional(value) ? null : /^\d{1,4}$/.test(value) && +value >= 1 && +value <= 1440 ? +value : undefined,
+  },
+  { key: 'text', prompt: 'Пришлите описание встречи. /skip — пропустить.', parse: limited(1800, '') },
+]
+
+const questions = [
+  ...originalQuestions.slice(0, 3),
+  {
+    key: 'format', prompt: 'Какой формат встречи? Онлайн, офлайн или гибрид. /skip — пропустить.',
+    parse: value => optional(value) ? null : Object.keys(formatLabels)
+      .find(key => formatLabels[key].toLowerCase() === value.toLowerCase()),
+  },
+  {
+    key: 'where', prompt: 'Укажите название площадки или адрес. /skip — пропустить.',
+    parse: value => /https?:\/\//i.test(value) ? undefined : limited(120, '')(value),
+  },
+  { key: 'payment', prompt: 'Какие условия оплаты? Например, «Бесплатно» или «Донат». /skip — пропустить.', parse: limited(200, '') },
+  { key: 'terms', prompt: 'Есть ли другие условия участия? Например, нужна запись. /skip — пропустить.', parse: limited(200, '') },
+  ...originalQuestions.slice(5, 7),
+  { key: 'host', prompt: 'Кто ведёт встречу, если это другой человек? /skip — пропустить.', parse: limited(160, '') },
+  { ...originalQuestions[7], key: 'description' },
+]
+
+const saveDraft = (db, id, step, detail) => db.prepare('INSERT OR REPLACE INTO drafts VALUES (?, ?, ?)')
+  .run(id, step, JSON.stringify(detail))
+const clearDraft = (db, id) => db.prepare('DELETE FROM drafts WHERE user_id=?').run(id)
+const startAt = draft => Date.parse(draft.date + 'T' + draft.time + ':00+03:00')
+const parsePrompt = 'Перешлите один анонс с текстом или подписью к фото. Можно также вставить текст. Результат получите здесь. /cancel — отменить проверку.'
+const adminCommand = /^\/(addevent|parse|publish|cancel|skip)$/
+const parseRequested = (db, id) => db.prepare('SELECT 1 FROM parse_requests WHERE user_id=?').get(id)
+const commandText = message => message.forward_origin ? '' : message.text?.trim() || ''
+const profileName = user => [user?.first_name, user?.last_name].filter(Boolean).join(' ')
+
+export function manualReply(db, config, message, featured = false) {
+  const id = message.from?.id
+  const input = commandText(message)
+  if (!id) return
+  const allowed = config.manualUsers.has(id)
+  if (/^\/start(?:\s|$)/.test(input)) {
+    return { text: allowed
+      ? 'Добавить встречу вручную — /addevent. Проверить разбор анонса — /parse.'
+      : 'Бот может присылать вам напоминания. Выберите время напоминания в календаре.',
+    showCommands: allowed }
+  }
+  if (!allowed) {
+    if (adminCommand.test(input)) return { text: 'У вашего аккаунта нет доступа к этой команде.' }
+    return
+  }
+  if (input === '/parse') {
+    db.prepare('INSERT OR IGNORE INTO parse_requests VALUES (?)').run(id)
+    return { text: parsePrompt }
+  }
+  if (input === '/addevent') {
+    db.prepare('DELETE FROM parse_requests WHERE user_id=?').run(id)
+    saveDraft(db, id, 0, { fieldsVersion: 2 })
+    return { text: questions[0].prompt + '\n\n/cancel — отменить добавление.' }
+  }
+  if (input === '/cancel') {
+    const cleared = db.prepare('DELETE FROM parse_requests WHERE user_id=?').run(id)
+    if (cleared.changes) return { text: 'Проверка разбора отменена.' }
+    clearDraft(db, id)
+    return { text: 'Черновик закрыт.' }
+  }
+  if (parseRequested(db, id)) {
+    const text = message.text ?? message.caption ?? ''
+    if (!text.trim() || input.startsWith('/')) return { text: parsePrompt }
+    const links = messageLinks(text, message.entities ?? message.caption_entities)
+    const origin = message.forward_origin
+    const profile = origin?.sender_user ?? origin?.sender_chat ?? origin?.chat
+    const author = profileName(profile) || profile?.title || origin?.sender_user_name || ''
+    db.prepare('DELETE FROM parse_requests WHERE user_id=?').run(id)
+    return {
+      text: 'Проверяю анонс через Groq.',
+      preview: {
+        text, links: JSON.stringify(links), posted_at: (origin?.date ?? message.date) * 1000,
+        author, authorLink: telegramProfile(profile?.username),
+      },
+    }
+  }
+  if (!input) return
+  const row = db.prepare('SELECT * FROM drafts WHERE user_id=?').get(id)
+  if (!row) {
+    if (input === '/publish') return { text: 'Чтобы начать добавление встречи, отправьте /addevent.' }
+    return
+  }
+  const draft = JSON.parse(row.detail)
+  const form = draft.fieldsVersion === 2 ? questions : originalQuestions
+  if (row.step === form.length) {
+    if (input !== '/publish') return { text: 'Отправьте /publish, чтобы добавить встречу, или /cancel, чтобы отменить.' }
+    if (startAt(draft) <= Date.now()) {
+      saveDraft(db, id, 1, draft)
+      return { text: 'Время начала уже прошло. ' + questions[1].prompt }
+    }
+    const author = profileName(message.from) || 'Организатор'
+    const eventId = saveEvent(db, {
+      title: draft.title, startsAt: startAt(draft), format: draft.format ?? null, where: draft.where,
+      terms: draft.terms, payment: draft.payment ?? '', link: draft.link, durationMinutes: draft.durationMinutes,
+      description: descriptionFor(draft), featured, author,
+      host: draft.host?.toLowerCase() === author.toLowerCase() ? '' : draft.host ?? '',
+      username: message.from.username, authorLink: telegramProfile(message.from.username),
+    })
+    clearDraft(db, id)
+    return { text: 'Встреча «' + getEvent(db, eventId).title + '» добавлена в календарь.', eventId }
+  }
+  const question = form[row.step]
+  if (input.startsWith('/') && !optional(input)) return { text: question.prompt }
+  const parsed = question.parse(input)
+  if (parsed === undefined) return { text: 'Проверьте ответ. ' + question.prompt }
+  draft[question.key] = parsed
+  if (question.key === 'time' && startAt(draft) <= Date.now()) {
+    saveDraft(db, id, 1, draft)
+    return { text: 'Время начала уже прошло. ' + questions[1].prompt }
+  }
+  const next = form[row.step + 1]
+  saveDraft(db, id, row.step + 1, draft)
+  if (next) return { text: next.prompt }
+  return { text: [
+    ...eventLines({ ...draft, startsAt: startAt(draft), description: descriptionFor(draft) }),
+    '\n/publish — добавить в календарь\n/cancel — отменить',
+  ].filter(Boolean).join('\n') }
+}
+
+export async function sendManualReply(message, reply, config) {
+  const params = { chat_id: message.chat.id, text: reply.text }
+  if (reply.eventId) {
+    params.reply_markup = { inline_keyboard: [[{
+      text: 'Открыть встречу', url: config.mini.href + '?startapp=event_' + reply.eventId,
+    }]] }
+  }
+  await telegram('sendMessage', params)
+  if (reply.preview) await sendParseResults(message.chat.id, reply.preview)
+}
+
+async function sendParseResults(chatId, preview) {
+  const send = text => telegram('sendMessage', {
+    chat_id: chatId, text, link_preview_options: { is_disabled: true },
+  })
+  let events
+  try {
+    events = await extractEvent(preview)
+  } catch (error) {
+    if (error.status === 429) {
+      const wait = error.retryAfter ? ' Повторите /parse через ' + Math.ceil(error.retryAfter) + ' с.'
+        : ' Повторите /parse позже.'
+      await send('Groq ограничил запросы.' + wait)
+    } else {
+      await send(error.status ? 'Groq вернул ошибку HTTP ' + error.status + '.'
+        : 'Не удалось разобрать анонс через Groq. Повторите /parse.')
+    }
+    return
+  }
+
+  let text = 'Найдено встреч: ' + events.length + '\nДата сообщения для разбора: ' + dateLabel(preview.posted_at)
+  if (preview.author || preview.authorLink) {
+    text += '\nАвтор анонса: ' + [preview.author, preview.authorLink].filter(Boolean).join(' · ')
+  }
+  for (const event of events) {
+    const entry = eventLines(event).join('\n')
+    if (text.length + entry.length > 3900) {
+      await send(text)
+      text = entry
+    } else {
+      text += '\n\n' + entry
+    }
+  }
+  await send(text + '\n\nРезультат проверки показан только в этом чате.')
+}
+
+const dateLabel = timestamp => moscowDay(new Date(timestamp)) + ' ' + timeLabel(timestamp) + ' МСК'
+const descriptionFor = draft => (draft.description ?? draft.text ?? '').replace(/https?:\/\/[^\s]+/gi, '').trim()
+
+function eventLines(event) {
+  return [
+    event.title,
+    'Когда: ' + dateLabel(event.startsAt),
+    event.description && 'Описание: ' + event.description,
+    event.format && 'Формат: ' + formatLabels[event.format],
+    event.where && 'Площадка: ' + event.where,
+    event.payment && 'Оплата: ' + event.payment,
+    event.terms && 'Условия: ' + event.terms,
+    event.durationMinutes && 'Длительность: ' + event.durationMinutes + ' мин.',
+    event.host && 'Ведущий: ' + event.host,
+    event.link && 'Ссылка: ' + event.link.slice(0, 1000),
+  ].filter(Boolean)
+}
