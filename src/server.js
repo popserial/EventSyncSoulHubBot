@@ -13,7 +13,7 @@ const env = process.env
 const userIds = value => new Set((value || '').split(',').map(id => id.trim()).filter(Boolean).map(Number))
 const config = {
   chat: Number(env.TELEGRAM_CHAT_ID),
-  announcements: Number(env.ANNOUNCEMENT_THREAD_ID || 0),
+  announcements: userIds(env.ANNOUNCEMENT_THREAD_ID?.trim() === '0' ? '' : env.ANNOUNCEMENT_THREAD_ID),
   digest: Number(env.DIGEST_THREAD_ID || 0),
   digestHour: Number(env.DIGEST_HOUR_MSK ?? 9),
   mini: safeLink(env.MINI_APP_LINK) ? new URL(env.MINI_APP_LINK) : null,
@@ -25,10 +25,9 @@ const missing = ['TELEGRAM_BOT_TOKEN', 'GROQ_API_KEY', 'TELEGRAM_CHAT_ID', 'MINI
   .filter(key => !env[key]?.trim() || (key === 'MINI_APP_LINK' && env[key] === 'https://t.me/your_bot/your_app'))
 if (missing.length) throw new Error('Заполните в .env: ' + missing.join(', '))
 if (!/^\-100\d+$/.test(env.TELEGRAM_CHAT_ID) || !Number.isSafeInteger(config.chat)
-    || !Number.isInteger(config.announcements) || config.announcements < 0
-    || !Number.isInteger(config.digest) || config.digest < 0 || (config.digest && config.digest === config.announcements)
+    || !Number.isInteger(config.digest) || config.digest < 0 || config.announcements.has(config.digest)
     || !Number.isInteger(config.digestHour) || config.digestHour < 0 || config.digestHour > 23
-    || [...config.miniAppUsers, ...config.manualUsers].some(id => !Number.isSafeInteger(id) || id < 1)
+    || [...config.announcements, ...config.miniAppUsers, ...config.manualUsers].some(id => !Number.isSafeInteger(id) || id < 1)
     || config.mini?.origin !== 'https://t.me' || config.mini.search || config.mini.hash
     || !/^\/[A-Za-z0-9_]+(?:\/[A-Za-z0-9_]+)?$/.test(config.mini.pathname)) {
   throw new Error('Проверьте параметры в .env по примеру .env.example')

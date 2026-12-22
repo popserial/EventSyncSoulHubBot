@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import Database from 'better-sqlite3'
-import { extractEvent, messageLinks, telegram, telegramProfile } from './integrations.js'
+import { capitalize, extractEvent, messageLinks, telegram, telegramProfile } from './integrations.js'
 import { moscowDay, dayStart, shiftDay, timeLabel } from './time.js'
 import { bindingCommand, bindingReply, groupTarget, groupThread, isAdmin, supergroupLink } from './bindings.js'
 import { isAnnouncementCandidate } from './announcement-filter.js'
@@ -40,6 +40,9 @@ export function openCalendar(path = 'data/calendar.sqlite') {
     CREATE TABLE IF NOT EXISTS digests (day TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
   `)
+  if (!db.pragma('table_info(parse_requests)').some(column => column.name === 'source')) {
+    db.exec('ALTER TABLE parse_requests ADD COLUMN source TEXT')
+  }
   return db
 }
 
@@ -54,21 +57,25 @@ function transaction(db, callback) {
   }
 }
 
+function normalizedEvent(event) {
+  return { ...event, title: capitalize(event.title), description: capitalize(event.description) }
+}
+
 export function getEvent(db, id) {
   const row = db.prepare('SELECT detail FROM events WHERE id=? AND hidden=0 AND withdrawn=0').get(id)
-  return row ? JSON.parse(row.detail) : null
+  return row ? normalizedEvent(JSON.parse(row.detail)) : null
 }
 
 export function listEvents(db, from, until) {
   return db.prepare('SELECT detail FROM events WHERE hidden=0 AND withdrawn=0 AND starts_at>=? AND starts_at<? ORDER BY starts_at,id')
-    .all(from, until).map(row => JSON.parse(row.detail))
+    .all(from, until).map(row => normalizedEvent(JSON.parse(row.detail)))
 }
 
 export function saveEvent(db, event, sourceId = null) {
   const id = event.id ?? db.prepare('INSERT INTO events (source_id, starts_at, detail) VALUES (?, ?, ?) RETURNING id')
     .get(sourceId, event.startsAt, '').id
   db.prepare('UPDATE events SET starts_at=?, detail=?, withdrawn=0 WHERE id=?')
-    .run(event.startsAt, JSON.stringify({ ...event, id }), id)
+    .run(event.startsAt, JSON.stringify({ ...normalizedEvent(event), id }), id)
   return id
 }
 
@@ -199,7 +206,7 @@ export async function poll(db, config, { onPrivateMessage, sendPrivateReply }) {
 }
 
 // Called in the same transaction as the Telegram offset. A preview is consumed exactly once.
-function decidePreview(db, config, query) {
+export function decidePreview(db, config, query) {
   const action = /^parse:(add|cancel):([a-f0-9]{32})$/.exec(query.data ?? '')
   if (!action) return
   const userId = query.from.id
@@ -214,12 +221,17 @@ function decidePreview(db, config, query) {
   const { events, original } = JSON.parse(row.detail)
   const ids = []
   let duplicates = 0
+  let linked = 0
   const now = Date.now()
   for (const event of events) {
     if (event.startsAt <= now) continue
     const existing = listEvents(db, event.startsAt, event.startsAt + 1).find(item =>
       !ids.includes(item.id) && sameAnnouncement(item, original.text, event))
     if (existing) {
+      if (!existing.source && original.source && existing.imported && existing.text?.trim() === original.text.trim()) {
+        saveEvent(db, { ...existing, source: original.source })
+        linked++
+      }
       duplicates++
       ids.push(existing.id)
     } else {
@@ -229,6 +241,7 @@ function decidePreview(db, config, query) {
   if (!ids.length) return { text: 'Все встречи из анонса уже начались.' }
   const summary = ['Добавлено в календарь: ' + (ids.length - duplicates) + '.']
   if (duplicates) summary.push('Уже в календаре: ' + duplicates + '.')
+  if (linked) summary.push('Добавлена ссылка на оригинал: ' + linked + '.')
   if (events.length > ids.length) summary.push('Уже начались: ' + (events.length - ids.length) + '.')
   return { text: summary.join(' '), ids }
 }
@@ -292,7 +305,7 @@ async function processAnnouncement(db, config) {
 export function applyOccurrences(db, job, extracted, featured) {
   const pending = db.prepare('DELETE FROM pending_links WHERE source_id=? RETURNING link').get(job.id)
   const rows = db.prepare('SELECT id, starts_at, withdrawn, detail FROM events WHERE source_id=?')
-    .all(job.id).map(row => ({ ...row, title: JSON.parse(row.detail).title }))
+    .all(job.id).map(row => ({ ...row, title: capitalize(JSON.parse(row.detail).title) }))
   const kept = new Set()
   for (const entry of extracted) {
     const sameTime = rows.filter(row => row.starts_at === entry.startsAt && !kept.has(row.id))
@@ -330,7 +343,7 @@ async function sendReminder(db, config) {
     WHERE r.run_at<=? AND r.sent=0 AND e.hidden=0 AND e.withdrawn=0 AND e.starts_at>? ORDER BY r.run_at LIMIT 1`)
     .get(Date.now(), Date.now())
   if (!row) return
-  const event = JSON.parse(row.detail)
+  const event = normalizedEvent(JSON.parse(row.detail))
   try {
     await telegram('sendMessage', {
       chat_id: row.user_id,

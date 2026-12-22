@@ -13,12 +13,29 @@ export function calendarAccess(user, member, config) {
   return { user, canDelete: administrator || config.manualUsers.has(user.id) }
 }
 
+function disconnect(db, thread) {
+  const removed = db.prepare('DELETE FROM bindings WHERE thread_id=?').run(thread)
+  db.prepare('UPDATE jobs SET run_at=NULL WHERE thread_id=? AND run_at IS NOT NULL').run(thread)
+  return removed.changes
+}
+
 export function initializeBindings(db, config) {
-  if (db.prepare("SELECT 1 FROM state WHERE key='topics_initialized'").get()) return
-  if (config.announcements) {
-    db.prepare('INSERT OR IGNORE INTO bindings VALUES (?, ?)').run(config.announcements, '')
-  }
-  db.prepare("INSERT INTO state VALUES ('topics_initialized', 1)").run()
+  // Track changes to the env list so /unbind survives a restart and /bind stays independent.
+  db.transaction(() => {
+    db.exec('CREATE TABLE IF NOT EXISTS env_topics (thread_id INTEGER PRIMARY KEY, manual INTEGER NOT NULL)')
+    const previous = new Map(db.prepare('SELECT * FROM env_topics').all().map(row => [row.thread_id, row.manual]))
+    for (const [thread, manual] of previous) {
+      if (config.announcements.has(thread)) continue
+      if (!manual) disconnect(db, thread)
+      db.prepare('DELETE FROM env_topics WHERE thread_id=?').run(thread)
+    }
+    for (const thread of config.announcements) {
+      if (previous.has(thread)) continue
+      const added = db.prepare('INSERT OR IGNORE INTO bindings VALUES (?, ?)').run(thread, '')
+      db.prepare('INSERT INTO env_topics VALUES (?, ?)').run(thread, Number(!added.changes))
+    }
+    if (config.digest) disconnect(db, config.digest)
+  })()
 }
 
 export function bindingCommand(message, config) {
@@ -41,14 +58,13 @@ export function bindingReply(db, config, message, command) {
     })].join('\n')
   }
   if (command.command === 'unbind') {
-    const removed = db.prepare('DELETE FROM bindings WHERE thread_id=?').run(thread)
-    if (!removed.changes) return 'Эта тема не была привязана.'
-    db.prepare('UPDATE jobs SET run_at=NULL WHERE thread_id=? AND run_at IS NOT NULL').run(thread)
+    if (!disconnect(db, thread)) return 'Эта тема не была привязана.'
     return 'Тема отключена. Уже добавленные встречи остаются в календаре.'
   }
   if (thread === config.digest) return 'Эта тема настроена для дайджеста. Привяжите тему с анонсами.'
   db.prepare(`INSERT INTO bindings VALUES (?, ?)
     ON CONFLICT(thread_id) DO UPDATE SET label=excluded.label WHERE excluded.label!=''`)
     .run(thread, command.label)
+  db.prepare('UPDATE env_topics SET manual=1 WHERE thread_id=?').run(thread)
   return 'Тема подключена. Бот будет собирать новые анонсы отсюда.'
 }

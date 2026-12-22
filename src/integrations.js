@@ -67,9 +67,10 @@ export const formatLabels = { online: 'Онлайн', offline: 'Офлайн', h
 
 const schema = `Верни ровно один JSON-объект без markdown. Если сообщение не является самостоятельным анонсом
 встречи, встреча отменена или дата либо время неоднозначны, верни {"events":[]}.
-Иначе верни {"events":[{"title":"краткое название","date":"YYYY-MM-DD","time":"HH:MM",
-"description":"о чём встреча и что будут делать участники","format":null,"where":"","payment":"","terms":"",
+Иначе верни {"events":[{"title":"Краткое название","date":"YYYY-MM-DD","time":"HH:MM",
+"description":"О чём встреча и что будут делать участники","format":null,"where":"","payment":"","terms":"",
 "host":"","durationMinutes":null,"linkIndex":null}]}.
+Начинай title и description с заглавной буквы. Пиши предложения с заглавной буквы.
 description — содержательная часть анонса своими словами. Не включай расписание, ссылки, рекламу или оплату.
 format — "online", "offline", "hybrid" или null, если формат неясен. Ссылка на видеозвонок означает онлайн.
 where — только название площадки, сервиса или адрес, если известны. Не помещай сюда URL или просто слово «онлайн».
@@ -143,6 +144,10 @@ function explicitPayment(text) {
   return ''
 }
 
+export function capitalize(value) {
+  return value?.replace(/^([^\p{L}\p{N}]*)(\p{L})/u, (_, prefix, letter) => prefix + letter.toLocaleUpperCase('ru'))
+}
+
 function validateEvent(event, links, job, singleEvent) {
   if (typeof event?.title !== 'string' || !event.title.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(event.date)
       || !/^([01]\d|2[0-3]):[0-5]\d$/.test(event.time)
@@ -159,9 +164,9 @@ function validateEvent(event, links, job, singleEvent) {
   const payment = withoutUrls(event.payment, 200) || (singleEvent ? explicitPayment(job.text) : '')
   const terms = withoutUrls(event.terms, 200)
   return {
-    title: event.title.trim().slice(0, 160),
+    title: capitalize(event.title.trim().slice(0, 160)),
     startsAt: Date.parse(event.date + 'T' + event.time + ':00+03:00'),
-    description: withoutUrls(event.description, 1800),
+    description: capitalize(withoutUrls(event.description, 1800)),
     format,
     where: placeFormat ? '' : place,
     payment,

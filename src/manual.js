@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { getEvent, saveEvent } from './calendar.js'
 import { isAdmin, supergroupLink } from './bindings.js'
-import { extractEvent, formatLabels, messageLinks, safeLink, telegram, telegramProfile } from './integrations.js'
+import { capitalize, extractEvent, formatLabels, messageLinks, safeLink, telegram, telegramProfile } from './integrations.js'
 import { dayStart, moscowDay, timeLabel } from './time.js'
 
 const optional = value => value === '/skip'
@@ -61,7 +61,21 @@ const clearDraft = (db, id) => db.prepare('DELETE FROM drafts WHERE user_id=?').
 const startAt = draft => Date.parse(draft.date + 'T' + draft.time + ':00+03:00')
 const parsePrompt = 'Перешлите один анонс или вставьте его текст. После разбора вы сможете добавить предстоящие встречи в календарь. /cancel — отменить.'
 const adminCommand = /^\/(addevent|parse|publish|cancel|skip)$/
-const parseRequested = (db, id) => db.prepare('SELECT 1 FROM parse_requests WHERE user_id=?').get(id)
+const parseRequested = (db, id) => db.prepare('SELECT source FROM parse_requests WHERE user_id=?').get(id)
+
+function sourceLink(value, chat) {
+  if (value.length > 150) return null
+  const match = /^https:\/\/t\.me\/(c\/([1-9]\d*)|[a-z][a-z0-9_]{3,31})\/(?:[1-9]\d*\/)?[1-9]\d*(?:\?single)?$/i.exec(value)
+  if (!match || (match[2] && '-100' + match[2] !== String(chat))) return null
+  return value
+}
+
+function findSource(db, origin, text) {
+  if (origin?.type !== 'user' || !origin.sender_user?.id) return null
+  const rows = db.prepare('SELECT source FROM jobs WHERE author_id=? AND posted_at=? AND text=? LIMIT 2')
+    .all(origin.sender_user.id, origin.date * 1000, text)
+  return rows.length === 1 ? rows[0].source : null
+}
 const commandText = message => message.forward_origin ? '' : message.text?.trim() || ''
 const profileName = user => [user?.first_name, user?.last_name].filter(Boolean).join(' ')
 
@@ -80,8 +94,11 @@ export function manualReply(db, config, message, featured = false) {
     if (adminCommand.test(input)) return { text: 'У вашего аккаунта нет доступа к этой команде.' }
     return
   }
-  if (input === '/parse') {
-    db.prepare('INSERT OR IGNORE INTO parse_requests VALUES (?)').run(id)
+  if (/^\/parse(?:\s|$)/.test(input)) {
+    const url = input.slice(6).trim()
+    const source = url ? sourceLink(url, config.chat) : null
+    if (url && !source) return { text: 'Скопируйте ссылку на сообщение в группе и отправьте /parse со ссылкой через пробел.' }
+    db.prepare('INSERT OR REPLACE INTO parse_requests (user_id,source) VALUES (?,?)').run(id, source)
     return { text: parsePrompt }
   }
   if (input === '/addevent') {
@@ -95,7 +112,8 @@ export function manualReply(db, config, message, featured = false) {
     clearDraft(db, id)
     return { text: 'Черновик закрыт.' }
   }
-  if (parseRequested(db, id)) {
+  const request = parseRequested(db, id)
+  if (request) {
     const text = message.text ?? message.caption ?? ''
     if (!text.trim() || input.startsWith('/')) return { text: parsePrompt }
     const links = messageLinks(text, message.entities ?? message.caption_entities)
@@ -109,8 +127,8 @@ export function manualReply(db, config, message, featured = false) {
         text, links: JSON.stringify(links), posted_at: (origin?.date ?? message.date) * 1000,
         author, username: profile?.username, authorLink: telegramProfile(profile?.username),
         authorId: origin?.sender_user?.id, anonymousAdmin: origin?.sender_chat?.id === config.chat,
-        source: origin?.type === 'channel' && origin.chat && origin.message_id
-          ? supergroupLink(origin.chat) + '/' + origin.message_id : null,
+        source: request.source ?? findSource(db, origin, text) ?? (origin?.type === 'channel' && origin.chat && origin.message_id
+          ? supergroupLink(origin.chat) + '/' + origin.message_id : null),
       },
     }
   }
@@ -188,6 +206,8 @@ async function sendParseResults(db, config, chatId, preview) {
   }
 
   let text = 'Найдено встреч: ' + events.length + '\nДата сообщения для разбора: ' + dateLabel(preview.posted_at)
+  if (events.length) text += preview.source ? '\nОригинал: ' + preview.source
+    : '\nНет ссылки на оригинал. Чтобы добавить её, повторите /parse со ссылкой на пост через пробел и перешлите анонс.'
   if (preview.author || preview.authorLink) {
     text += '\nАвтор анонса: ' + [preview.author, preview.authorLink].filter(Boolean).join(' · ')
   }
@@ -240,9 +260,9 @@ const descriptionFor = draft => (draft.description ?? draft.text ?? '').replace(
 
 function eventLines(event) {
   return [
-    event.title,
+    capitalize(event.title),
     'Когда: ' + dateLabel(event.startsAt),
-    event.description && 'Описание: ' + event.description,
+    event.description && 'Описание: ' + capitalize(event.description),
     event.format && 'Формат: ' + formatLabels[event.format],
     event.where && 'Площадка: ' + event.where,
     event.payment && 'Оплата: ' + event.payment,
