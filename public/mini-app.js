@@ -1,4 +1,13 @@
 const tg = window.Telegram?.WebApp
+// Some iOS WebViews ignore the viewport scale limit.
+document.addEventListener('gesturestart', event => event.preventDefault(), { passive: false })
+document.addEventListener('touchmove', event => {
+  if (event.touches.length > 1 && event.cancelable) event.preventDefault()
+}, { passive: false })
+if (tg?.isVersionAtLeast?.('6.9')) {
+  tg.setHeaderColor('#171629')
+  tg.setBackgroundColor('#171629')
+}
 tg?.ready()
 tg?.expand()
 
@@ -13,7 +22,8 @@ const dateLong = new Intl.DateTimeFormat('ru', {
 })
 const dateShort = new Intl.DateTimeFormat('ru', { ...moscow, day: 'numeric', month: 'short' })
 const weekDay = new Intl.DateTimeFormat('ru', { ...moscow, weekday: 'short' })
-const month = new Intl.DateTimeFormat('ru', { ...moscow, month: 'long' })
+const month = new Intl.DateTimeFormat('ru', { ...moscow, month: 'long', year: 'numeric' })
+const dayLabel = new Intl.DateTimeFormat('ru', { ...moscow, day: 'numeric', month: 'long' })
 const dayDate = day => new Date(day + 'T00:00:00+03:00')
 const offsetDay = (day, offset) => dayFormat.format(dayDate(day).getTime() + offset * dayMs)
 const capital = string => string[0].toUpperCase() + string.slice(1)
@@ -112,18 +122,20 @@ function eventCard(event, searching) {
   const row = node('div', 'summary')
   const label = node('div')
   label.append(node('h2', '', event.title))
-  const subtitle = [event.featured ? '★ Встреча админа' : '', formatLabels[event.format], event.payment, event.terms]
+  const subtitle = [formatLabels[event.format], event.payment, event.terms]
     .filter(Boolean).join(' · ')
   if (subtitle) label.append(node('p', 'muted', subtitle))
   const time = node('div', 'time', hm.format(event.startsAt))
   if (searching) time.append(node('small', '', dateShort.format(event.startsAt)))
+  if (event.durationMinutes) time.append(node('small', '', event.durationMinutes + ' мин'))
+  if (event.featured) time.append(node('span', 'featured-label', '★ Встреча админа'))
   row.append(time, label)
   const actions = node('div', 'actions')
   if (event.startsAt > Date.now()) {
-    actions.append(button(event.reminder ? 'Напоминание' : 'Напомнить', 'button outline',
+    actions.append(button(event.reminder ? '✓ Напоминание' : 'Напомнить', 'button remind',
       () => openEvent(event, true)))
   }
-  actions.append(button('Подробнее', 'button soft', () => openEvent(event)))
+  actions.append(button('Подробнее →', 'button more', () => openEvent(event)))
   card.append(row, actions)
   return card
 }
@@ -138,7 +150,12 @@ function renderResults(list) {
       .some(value => value?.toLocaleLowerCase('ru').includes(search))
     return dayFormat.format(event.startsAt) === selected
   })
-  list.replaceChildren(...results.map(event => eventCard(event, Boolean(search))))
+  const heading = node('div', 'heading')
+  const date = dayDate(selected)
+  const prefix = selected === state.today ? 'Сегодня' : capital(weekDay.format(date))
+  heading.append(node('strong', '', search ? 'Результаты поиска' : prefix + ', ' + dayLabel.format(date)),
+    node('span', 'muted', 'Встреч · ' + results.length))
+  list.replaceChildren(heading, ...results.map(event => eventCard(event, Boolean(search))))
   if (!results.length) list.append(node('p', 'empty', search ? 'Ничего не найдено.' : 'В этот день встреч нет.'))
 }
 
@@ -146,7 +163,7 @@ function renderList() {
   tg?.BackButton?.hide()
   const top = node('header', 'top')
   const title = node('div', 'heading')
-  title.append(node('h1', '', 'Встречи'), node('span', 'muted', capital(month.format(dayDate(selected))) + ' · время МСК'))
+  title.append(node('span', 'brand', 'SoulHub'), node('h1', '', 'Встречи'))
   const search = node('input', 'search')
   search.type = 'search'
   search.placeholder = 'Поиск по всем встречам'
@@ -167,14 +184,18 @@ function renderList() {
     renderList()
   })
   next.setAttribute('aria-label', 'Следующая неделя')
-  navigation.append(previous, button('Сегодня', 'today', () => {
+  navigation.append(node('strong', '', capital(month.format(dayDate(selected))).replace(/\s*г\.$/, '')),
+    previous, button('Сегодня', 'today', () => {
     selected = state.today
     week = offsetDay(selected, -1)
     query = ''
     renderList()
   }), next)
-  calendar.append(dateStrip(), navigation)
-  top.append(title, search, calendar)
+  calendar.append(navigation, dateStrip())
+  const searchBox = node('div', 'search-box')
+  searchBox.append(search)
+  title.append(node('span', 'muted', 'Время МСК'))
+  top.append(title, searchBox, calendar)
   const list = node('section', 'events')
   list.setAttribute('aria-label', 'Список встреч')
   search.addEventListener('input', () => {
