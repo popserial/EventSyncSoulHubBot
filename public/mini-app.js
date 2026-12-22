@@ -212,10 +212,9 @@ function field(label, content) {
   return row
 }
 
-async function downloadCalendar(event) {
+async function downloadCalendar(event, ticketUrl) {
   if (tg?.initData && tg.isVersionAtLeast?.('8.0') && tg.downloadFile && location.protocol === 'https:') {
-    const result = await (await api('/' + event.id + '/calendar', 'POST')).json()
-    tg.downloadFile({ url: new URL(result.path, location.origin).href, file_name: 'meeting.ics' })
+    tg.downloadFile({ url: ticketUrl, file_name: 'meeting.ics' })
     return
   }
   const response = await api('/' + event.id + '/calendar')
@@ -227,6 +226,77 @@ async function downloadCalendar(event) {
   file.click()
   file.remove()
   setTimeout(() => URL.revokeObjectURL(url), 30_000)
+}
+
+function calendarMenu(event) {
+  const box = node('div', 'calendar-export')
+  const panel = node('div', 'export-options')
+  panel.hidden = true
+  panel.id = 'export-options'
+  const toggle = button('Добавить в мой календарь', 'button soft', async () => {
+    if (!panel.hidden) return close()
+    toggle.textContent = 'Готовим событие…'
+    try {
+      await prepare()
+      panel.hidden = false
+      toggle.setAttribute('aria-expanded', 'true')
+      panel.scrollIntoView({ block: 'nearest' })
+    } finally {
+      toggle.textContent = 'Добавить в мой календарь'
+    }
+  })
+  toggle.setAttribute('aria-controls', panel.id)
+  toggle.setAttribute('aria-expanded', 'false')
+  function close() {
+    panel.hidden = true
+    panel.replaceChildren()
+    toggle.setAttribute('aria-expanded', 'false')
+    toggle.focus()
+  }
+  async function prepare() {
+    // Prepare before the next tap so openLink/share run directly from a user gesture.
+    const issued = Date.now()
+    const { path } = await (await api('/' + event.id + '/calendar', 'POST')).json()
+    const url = new URL(path, location.origin)
+    const open = new URL(url)
+    open.searchParams.set('open', '1')
+    const fresh = action => async () => {
+      if (Date.now() - issued < 110_000) return action()
+      await prepare()
+      notify('Ссылка обновлена. Нажмите ещё раз.')
+    }
+    const preview = button('Открыть событие', 'button primary', fresh(() => {
+      if (tg?.initData && tg.openLink) tg.openLink(open.href)
+      else window.open(open.href, '_blank', 'noopener,noreferrer')
+    }))
+    const download = button('Скачать файл .ics', 'button soft', fresh(() => downloadCalendar(event, url.href)))
+    panel.replaceChildren(preview, download)
+    if (tg?.platform === 'ios') {
+      panel.append(node('p', 'muted', 'Если виден только просмотр, отправьте файл себе и откройте вложение в приложении «Почта».'))
+    }
+    panel.append(button('Отмена', 'button', close))
+    if (navigator.share && navigator.canShare) void addShare(url, download)
+  }
+  async function addShare(url, download) {
+    try {
+      const response = await fetch(url)
+      if (!response.ok) return
+      const file = new File([await response.blob()], 'meeting.ics', { type: 'text/calendar' })
+      const data = { files: [file] }
+      if (!navigator.canShare(data)) return
+      download.before(button('Поделиться файлом…', 'button outline', async () => {
+        try {
+          await navigator.share(data)
+        } catch (error) {
+          if (error.name !== 'AbortError') notify('Не удалось передать файл. Попробуйте скачать его.')
+        }
+      }))
+    } catch {
+      // Some WebViews expose Web Share but do not support calendar files.
+    }
+  }
+  box.append(toggle, panel)
+  return box
 }
 
 async function setReminder(event, minutes, box) {
@@ -300,7 +370,7 @@ function openEvent(event, focusReminder = false) {
     controls.append(reminder)
   }
   if (event.link) controls.append(link('Открыть ссылку встречи', 'button primary', event.link))
-  controls.append(button('Добавить в мой календарь', 'button soft', () => downloadCalendar(event)))
+  controls.append(calendarMenu(event))
   if (state.isAdmin) {
     controls.append(button('Удалить встречу', 'button danger', async () => {
       if (!window.confirm('Удалить эту встречу из календаря?')) return

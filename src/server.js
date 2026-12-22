@@ -94,10 +94,10 @@ function calendarFile(event) {
   return Buffer.from(folded.join('\r\n') + '\r\n')
 }
 
-function sendCalendar(response, event) {
+function sendCalendar(response, event, inline = false) {
   return reply(response, 200, calendarFile(event), {
     'Content-Type': 'text/calendar; charset=utf-8',
-    'Content-Disposition': 'attachment; filename="meeting.ics"',
+    'Content-Disposition': (inline ? 'inline' : 'attachment') + '; filename="meeting.ics"',
     'Access-Control-Allow-Origin': 'https://web.telegram.org',
   })
 }
@@ -138,7 +138,8 @@ async function route(request, response) {
       return fail(response, 403, 'Срок действия ссылки истёк.')
     }
     const event = getEvent(db, Number(eventRoute[1]))
-    return event ? sendCalendar(response, event) : fail(response, 404, 'Встреча не найдена.')
+    return event ? sendCalendar(response, event, url.searchParams.get('open') === '1')
+      : fail(response, 404, 'Встреча не найдена.')
   }
   if (!request.headers['x-telegram-init-data']) {
     return fail(response, 403, 'Откройте календарь через профиль бота в Telegram. Для входа нужны данные Telegram Mini App.')
