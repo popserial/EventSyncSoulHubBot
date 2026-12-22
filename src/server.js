@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { openCalendar, getEvent, hideEvent, listEvents, poll, runJobs } from './calendar.js'
-import { formatLabels, safeLink, telegram, telegramUser } from './integrations.js'
+import { checkMembership, formatLabels, safeLink, telegramUser } from './integrations.js'
 import { dayStart, moscowDay, shiftDay } from './time.js'
 import { manualReply, sendManualReply } from './manual.js'
 import { enablePrivateMenu, syncCommandMenus } from './command-menu.js'
@@ -63,7 +63,7 @@ async function member(request) {
   const user = telegramUser(request.headers['x-telegram-init-data'] || '')
   if (!user) return null
   if (config.miniAppUsers.size && !config.miniAppUsers.has(user.id)) return null
-  const result = await telegram('getChatMember', { chat_id: config.chat, user_id: user.id })
+  const result = await checkMembership({ chat_id: config.chat, user_id: user.id }, operation(request))
   return calendarAccess(user, result, config)
 }
 
@@ -183,9 +183,15 @@ async function route(request, response) {
   return fail(response, 405, 'Метод недоступен.')
 }
 
+function operation(request) {
+  const path = request.url.split('?')[0]
+  return 'Mini App ' + request.method + ' ' + (/^\/api\/events(?:\/\d+(?:\/(?:calendar|reminder)(?:\/\d+)?)?)?$/.test(path) ? path : '/')
+}
+
 createServer((request, response) => {
+  const started = Date.now()
   route(request, response).catch(error => {
-    console.error('Запрос: ' + error.message)
+    console.error(new Date().toISOString(), operation(request), Date.now() - started + ' мс ·', error.message)
     if (!response.headersSent) fail(response, 503, 'Сервис временно недоступен. Попробуйте ещё раз.')
     else response.end()
   })

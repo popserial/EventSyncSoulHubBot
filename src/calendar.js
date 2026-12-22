@@ -3,7 +3,7 @@ import { dirname } from 'node:path'
 import Database from 'better-sqlite3'
 import { capitalize, extractEvent, messageLinks, telegram, telegramProfile } from './integrations.js'
 import { moscowDay, dayStart, shiftDay, timeLabel } from './time.js'
-import { bindingCommand, bindingReply, groupTarget, groupThread, isAdmin, supergroupLink } from './bindings.js'
+import { bindingCommand, bindingReply, deliverBindingReply, groupTarget, groupThread, isAdmin, supergroupLink } from './bindings.js'
 import { isAnnouncementCandidate } from './announcement-filter.js'
 
 export function openCalendar(path = 'data/calendar.sqlite') {
@@ -36,6 +36,7 @@ export function openCalendar(path = 'data/calendar.sqlite') {
     );
     CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS bindings (thread_id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS topic_names (thread_id INTEGER PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS command_menus (scope TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS digests (day TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -124,6 +125,12 @@ export function ingestUpdate(db, update, config) {
   if (message.chat.id !== config.chat || !message.chat.is_forum) return
   const thread = groupThread(message)
   if (!db.prepare('SELECT 1 FROM bindings WHERE thread_id=?').get(thread)) return
+  const topicName = message.forum_topic_edited?.name || message.forum_topic_created?.name
+  if (topicName) {
+    db.prepare('INSERT OR REPLACE INTO topic_names VALUES (?, ?)').run(thread, topicName)
+  } else if (message.reply_to_message?.message_id === thread && message.reply_to_message.forum_topic_created?.name) {
+    db.prepare('INSERT OR IGNORE INTO topic_names VALUES (?, ?)').run(thread, message.reply_to_message.forum_topic_created.name)
+  }
   const content = message.text ?? message.caption ?? ''
   const existing = db.prepare('SELECT 1 FROM jobs WHERE id=?').get(message.message_id)
   if (/^\s*\/[a-z]/i.test(content)) return
@@ -150,15 +157,20 @@ export function ingestUpdate(db, update, config) {
 }
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
-const report = (task, error) => console.error(task + ': ' + error.message)
+const report = (task, error) => console.error(new Date().toISOString(), task + ': ' + error.message)
 
 export async function poll(db, config, { onPrivateMessage, sendPrivateReply }) {
   let offset = db.prepare("SELECT value FROM state WHERE key='offset'").get()?.value ?? 0
+  let interrupted = false
   while (true) {
     try {
       const updates = await telegram('getUpdates', {
         offset, timeout: 30, allowed_updates: ['message', 'edited_message', 'callback_query'],
       }, 40_000)
+      if (interrupted) {
+        console.info(new Date().toISOString(), 'Telegram getUpdates · получение сообщений возобновлено')
+        interrupted = false
+      }
       for (const update of updates) {
         const topicCommand = bindingCommand(update.message, config)
         const privateMessage = update.message?.chat.type === 'private' ? update.message : null
@@ -192,13 +204,12 @@ export async function poll(db, config, { onPrivateMessage, sendPrivateReply }) {
           if (!reply.preview) await delivery
         }
         if (topicReply) {
-          await telegram('sendMessage', {
-            ...groupTarget(config.chat, groupThread(update.message)), text: topicReply,
-            link_preview_options: { is_disabled: true },
-          }).catch(error => report('Ответ на команду в теме', error))
+          await deliverBindingReply(update.message, topicReply, telegram)
+            .catch(error => report('Не удалось отправить результат привязки в личку', error))
         }
       }
     } catch (error) {
+      interrupted = true
       report('Получение сообщений', error)
       await pause(Math.max(3000, (error.retryAfter || 0) * 1000))
     }

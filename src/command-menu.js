@@ -2,10 +2,10 @@ import { telegram } from './integrations.js'
 
 const groupCommands = [
   { command: 'bind', description: 'Подключить текущую тему' },
-  { command: 'bindings', description: 'Показать подключённые темы' },
   { command: 'unbind', description: 'Отключить текущую тему' },
 ]
 const privateCommands = [
+  { command: 'bindings', description: 'Темы с анонсами и статус дайджеста' },
   { command: 'addevent', description: 'Добавить встречу' },
   { command: 'parse', description: 'Разобрать анонс и добавить встречу' },
   { command: 'skip', description: 'Пропустить поле черновика' },

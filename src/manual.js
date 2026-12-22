@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { getEvent, saveEvent } from './calendar.js'
-import { isAdmin, supergroupLink } from './bindings.js'
+import { bindingSummary, isAdmin, supergroupLink } from './bindings.js'
 import { capitalize, extractEvent, formatLabels, messageLinks, safeLink, telegram, telegramProfile } from './integrations.js'
 import { dayStart, moscowDay, timeLabel } from './time.js'
 
@@ -60,7 +60,7 @@ const saveDraft = (db, id, step, detail) => db.prepare('INSERT OR REPLACE INTO d
 const clearDraft = (db, id) => db.prepare('DELETE FROM drafts WHERE user_id=?').run(id)
 const startAt = draft => Date.parse(draft.date + 'T' + draft.time + ':00+03:00')
 const parsePrompt = 'Перешлите один анонс или вставьте его текст. После разбора вы сможете добавить предстоящие встречи в календарь. /cancel — отменить.'
-const adminCommand = /^\/(addevent|parse|publish|cancel|skip)$/
+const adminCommand = /^\/(addevent|parse|publish|cancel|skip|bindings)$/
 const parseRequested = (db, id) => db.prepare('SELECT source FROM parse_requests WHERE user_id=?').get(id)
 
 function sourceLink(value, chat) {
@@ -86,13 +86,16 @@ export function manualReply(db, config, message, featured = false) {
   const allowed = config.manualUsers.has(id)
   if (/^\/start(?:\s|$)/.test(input)) {
     return { text: allowed
-      ? 'Добавить встречу вручную — /addevent. Разобрать и добавить анонс — /parse.'
+      ? 'Темы и статус дайджеста — /bindings. Добавить встречу вручную — /addevent. Разобрать и добавить анонс — /parse.'
       : 'Бот может присылать вам напоминания. Выберите время напоминания в календаре.',
     showCommands: allowed }
   }
   if (!allowed) {
     if (adminCommand.test(input)) return { text: 'У вашего аккаунта нет доступа к этой команде.' }
     return
+  }
+  if (input === '/bindings' || (config.botUsername && input.toLowerCase() === '/bindings@' + config.botUsername)) {
+    return { text: bindingSummary(db, config), disablePreview: true }
   }
   if (/^\/parse(?:\s|$)/.test(input)) {
     const url = input.slice(6).trim()
@@ -177,6 +180,7 @@ export function manualReply(db, config, message, featured = false) {
 
 export async function sendManualReply(message, reply, config, db) {
   const params = { chat_id: message.chat.id, text: reply.text }
+  if (reply.disablePreview) params.link_preview_options = { is_disabled: true }
   if (reply.eventId) {
     params.reply_markup = { inline_keyboard: [[{
       text: 'Открыть встречу', url: config.mini.href + '?startapp=event_' + reply.eventId,

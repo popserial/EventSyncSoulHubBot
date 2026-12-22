@@ -10,17 +10,50 @@ export class RemoteError extends Error {
 }
 
 export async function telegram(method, data, timeout = 12_000) {
-  const response = await fetch('https://api.telegram.org/bot' + process.env.TELEGRAM_BOT_TOKEN + '/' + method, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-    signal: AbortSignal.timeout(timeout),
-  })
-  const payload = await response.json()
+  let response, payload
+  try {
+    response = await fetch('https://api.telegram.org/bot' + process.env.TELEGRAM_BOT_TOKEN + '/' + method, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+      signal: AbortSignal.timeout(timeout),
+    })
+    payload = await response.json()
+    if (typeof payload?.ok !== 'boolean') throw new SyntaxError()
+  } catch (cause) {
+    // Keep request URLs, credentials and response bodies out of the log.
+    const reason = cause.name === 'TimeoutError' ? 'таймаут ' + timeout + ' мс'
+      : cause instanceof SyntaxError ? 'неверный формат ответа' : cause.cause?.code || 'сбой сети'
+    const error = new Error('Telegram ' + method + (response ? ' HTTP ' + response.status : '') + ' · ' + reason)
+    error.transient = !response || response.ok || response.status >= 500
+    throw error
+  }
   if (!response.ok || !payload.ok) {
-    throw new RemoteError('Telegram', payload.error_code || response.status, payload.parameters?.retry_after)
+    const error = new RemoteError('Telegram ' + method, payload.error_code || response.status, payload.parameters?.retry_after)
+    error.transient = error.status >= 500
+    if (method === 'getUpdates' && error.status === 409) {
+      const description = payload.description || ''
+      if (/webhook/i.test(description)) error.message += ' · включён webhook'
+      else if (/other getUpdates/i.test(description)) error.message += ' · другой процесс получает сообщения с тем же токеном'
+      else error.message += ' · конфликт получения обновлений'
+    }
+    if (error.retryAfter) error.message += ' · повтор через ' + error.retryAfter + ' с'
+    throw error
   }
   return payload.result
+}
+
+export async function checkMembership(data, operation, request = telegram) {
+  try {
+    return await request('getChatMember', data, 5500)
+  } catch (error) {
+    if (!error.transient) throw error
+    console.warn(new Date().toISOString(), operation, error.message, '· повтор 1/1')
+    await new Promise(resolve => setTimeout(resolve, 400))
+    const result = await request('getChatMember', data, 5500)
+    console.info(new Date().toISOString(), operation, '· повторная проверка доступа выполнена')
+    return result
+  }
 }
 
 export function telegramUser(initData, now = Date.now()) {
