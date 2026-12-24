@@ -93,7 +93,6 @@ async function api(path = '', method = 'GET') {
 
 function dateStrip(counts, offset = 0) {
   const strip = node('div', 'week')
-  const active = offsetDay(selected, offset)
   for (let i = 0; i < 7; i++) {
     const day = offsetDay(week, i + offset)
     const date = dayDate(day)
@@ -104,8 +103,8 @@ function dateStrip(counts, offset = 0) {
       renderList()
     })
     tile.classList.toggle('featured', featured)
-    tile.classList.toggle('current', day === active)
-    tile.setAttribute('aria-pressed', String(day === active))
+    tile.classList.toggle('current', day === selected)
+    tile.setAttribute('aria-pressed', String(day === selected))
     tile.setAttribute('aria-label', dateLong.format(date) + ', встреч: ' + count)
     tile.append(
       node('span', '', capital(weekDay.format(date))),
@@ -117,9 +116,9 @@ function dateStrip(counts, offset = 0) {
   return strip
 }
 
-function changeWeek(direction) {
-  selected = offsetDay(selected, direction * 7)
-  week = offsetDay(week, direction * 7)
+function shiftDates(days) {
+  selected = offsetDay(selected, days)
+  week = offsetDay(week, days)
   renderList()
 }
 
@@ -134,31 +133,61 @@ function weekSlider() {
     entry.featured ||= Boolean(event.featured)
     counts.set(day, entry)
   }
-  track.append(dateStrip(counts))
+  const strip = dateStrip(counts)
+  const rows = new Map([[0, strip]])
+  track.append(strip)
   viewport.append(track)
-  let start, shift = 0, moving = false
+  let start, step, shift = 0, moving = false
+  let highlighted = strip.querySelector('.current')
+  const anchor = Array.from(strip.children).indexOf(highlighted)
   const translate = x => 'translateX(' + x + 'px)'
+  const nearest = () => -Math.sign(shift) * Math.round(Math.abs(shift) / step)
+
+  function ensureRow(index) {
+    if (rows.has(index)) return
+    const row = dateStrip(counts, index * 7)
+    row.inert = true
+    row.classList.add('week-neighbour')
+    row.style.transform = 'translateX(' + index * 7 * step + 'px)'
+    track.append(row)
+    rows.set(index, row)
+  }
+
+  function highlight(days) {
+    const index = anchor + days
+    const row = rows.get(Math.floor(index / 7))
+    const next = row.children[((index % 7) + 7) % 7]
+    if (highlighted === next) return
+    highlighted.classList.remove('current')
+    next.classList.add('current')
+    highlighted = next
+  }
 
   function finish(cancelled) {
     start = null
     if (!shift) return
-    const width = viewport.clientWidth
-    const threshold = Math.max(50, width * 0.18)
-    const direction = cancelled || Math.abs(shift) < threshold ? 0 : -Math.sign(shift)
+    const days = cancelled ? 0 : nearest()
+    highlight(days)
     moving = true
     const animation = track.animate([
-      { transform: translate(shift) }, { transform: translate(-direction * width) },
+      { transform: translate(shift) }, { transform: translate(-days * step) },
     ], {
-      duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : direction ? 340 : 210,
-      easing: 'cubic-bezier(.22,.68,.28,1)', fill: 'forwards',
+      duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 155,
+      easing: 'ease-out', fill: 'forwards',
     })
     shift = 0
     animation.onfinish = () => {
       if (!viewport.isConnected) return
-      if (direction) changeWeek(direction)
+      if (days) shiftDates(days)
       else {
         track.style.transform = ''
         animation.cancel()
+        for (const [index, row] of rows) {
+          if (index) {
+            row.remove()
+            rows.delete(index)
+          }
+        }
         moving = false
       }
     }
@@ -168,6 +197,7 @@ function weekSlider() {
     if (moving) return
     if (event.touches.length !== 1) return finish(true)
     start = event.touches[0]
+    step = strip.children[1].getBoundingClientRect().left - strip.children[0].getBoundingClientRect().left
   }, { passive: true })
   viewport.addEventListener('touchmove', event => {
     if (!start) return
@@ -182,18 +212,13 @@ function weekSlider() {
       }
     }
     if (event.cancelable) event.preventDefault()
-    // Keep both neighbours out of the tab order until the week changes.
-    if (track.childElementCount === 1) {
-      for (const offset of [-7, 7]) {
-        const neighbour = dateStrip(counts, offset)
-        neighbour.inert = true
-        neighbour.classList.add(offset < 0 ? 'week-before' : 'week-after')
-        track.append(neighbour)
-      }
-    }
-    const limit = viewport.clientWidth * 0.9
-    shift = Math.max(-limit, Math.min(limit, dx * 0.8))
+    // Follow the finger 1:1, independent of velocity. Only render rows entering view.
+    shift = dx
+    const position = -shift / (step * 7)
+    ensureRow(Math.floor(position))
+    ensureRow(Math.ceil(position))
     track.style.transform = translate(shift)
+    highlight(nearest())
   }, { passive: false })
   viewport.addEventListener('touchend', event => {
     if (shift && event.cancelable) event.preventDefault()
@@ -261,9 +286,9 @@ function renderList() {
   const calendar = node('nav', 'calendar')
   calendar.setAttribute('aria-label', 'Выбрать день')
   const navigation = node('div', 'navigation')
-  const previous = button('‹', 'arrow', () => changeWeek(-1))
+  const previous = button('‹', 'arrow', () => shiftDates(-7))
   previous.setAttribute('aria-label', 'Предыдущая неделя')
-  const next = button('›', 'arrow', () => changeWeek(1))
+  const next = button('›', 'arrow', () => shiftDates(7))
   next.setAttribute('aria-label', 'Следующая неделя')
   navigation.append(node('strong', '', capital(month.format(dayDate(selected))).replace(/\s*г\.$/, '')),
     previous, button('Сегодня', 'today', () => {
