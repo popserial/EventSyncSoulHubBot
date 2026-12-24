@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { openCalendar, getEvent, hideEvent, listEvents, poll, runJobs } from './calendar.js'
@@ -8,6 +9,13 @@ import { manualReply, sendManualReply } from './manual.js'
 import { enablePrivateMenu, syncCommandMenus } from './command-menu.js'
 import { initializeBindings, calendarAccess } from './bindings.js'
 import { paymentDetails, publicEvent } from './event-contacts.js'
+
+// Give the first TCP address time for a retransmission before trying the next
+// family. On BotHost the IPv6 fallback can fail immediately with ENETUNREACH.
+if (getDefaultAutoSelectFamilyAttemptTimeout() === 250) {
+  setDefaultAutoSelectFamilyAttemptTimeout(2000)
+}
+console.info('Node TCP · время попытки до смены адреса:', getDefaultAutoSelectFamilyAttemptTimeout(), 'мс')
 
 const port = Number(process.env.PORT || 3000)
 const env = process.env
