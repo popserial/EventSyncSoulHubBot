@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { moscowDay, timeLabel, dayStart } from './time.js'
 import { tracedFetch, networkDetails } from './telegram-diagnostics.js'
+import { redactPhones } from './event-contacts.js'
 
 export class RemoteError extends Error {
   constructor(service, status, retryAfter) {
@@ -141,7 +142,7 @@ export async function extractEvent(job) {
       messages: [
         { role: 'system', content: schema },
         { role: 'user', content: JSON.stringify({
-          publishedMsk: moscowDay(date) + ' ' + timeLabel(date), authorName: job.author || '', text: job.text, links,
+          publishedMsk: moscowDay(date) + ' ' + timeLabel(date), authorName: job.author || '', text: redactPhones(job.text), links,
         }) },
       ],
       response_format: { type: 'json_object' },

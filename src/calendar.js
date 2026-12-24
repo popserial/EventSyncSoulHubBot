@@ -6,6 +6,7 @@ import { moscowDay, dayStart, shiftDay, timeLabel } from './time.js'
 import { bindingCommand, bindingReply, deliverBindingReply, groupTarget, groupThread, isAdmin, supergroupLink } from './bindings.js'
 import { isAnnouncementCandidate } from './announcement-filter.js'
 import { probeTelegram } from './telegram-diagnostics.js'
+import { publicEvent, redactPhones } from './event-contacts.js'
 
 export function openCalendar(path = 'data/calendar.sqlite') {
   mkdirSync(dirname(path), { recursive: true })
@@ -40,6 +41,7 @@ export function openCalendar(path = 'data/calendar.sqlite') {
     CREATE TABLE IF NOT EXISTS topic_names (thread_id INTEGER PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS command_menus (scope TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS digests (day TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS digest_posts (day TEXT PRIMARY KEY, thread INTEGER, message_id INTEGER, body TEXT);
     CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
   `)
   if (!db.pragma('table_info(parse_requests)').some(column => column.name === 'source')) {
@@ -374,7 +376,7 @@ async function sendReminder(db, config) {
   try {
     await telegram('sendMessage', {
       chat_id: row.user_id,
-      text: event.title + '\nНачало в ' + timeLabel(event.startsAt) + ' МСК',
+      text: redactPhones(event.title) + '\nНачало в ' + timeLabel(event.startsAt) + ' МСК',
       reply_markup: { inline_keyboard: [[{
         text: 'Открыть встречу', url: config.mini.href + '?startapp=event_' + event.id,
       }]] },
@@ -393,36 +395,58 @@ async function sendReminder(db, config) {
   }
 }
 
-async function sendDigest(db, config) {
+export async function sendDigest(db, config, send = telegram, now = Date.now()) {
   if (!config.digest) return
-  const day = moscowDay()
+  const day = moscowDay(now)
   const midnight = dayStart(day)
-  if (Date.now() < midnight + config.digestHour * 3_600_000
-      || db.prepare('SELECT 1 FROM digests WHERE day=?').get(day)) return
+  if (now < midnight + config.digestHour * 3_600_000) return
+  const post = db.prepare('SELECT * FROM digest_posts WHERE day=?').get(day)
+  if (post && post.thread !== config.digest) return
+  if (!post && db.prepare('SELECT 1 FROM digests WHERE day=?').get(day)) return
   const tomorrow = dayStart(shiftDay(day, 1))
-  const today = listEvents(db, Math.max(midnight, Date.now()), tomorrow)
-  if (!today.length) return
+  const today = listEvents(db, now, tomorrow)
   const weekday = (new Date(midnight + 3 * 3_600_000).getUTCDay() + 6) % 7
   const nextMonday = dayStart(shiftDay(day, 7 - weekday))
-  const later = listEvents(db, tomorrow, nextMonday).length
+  const later = db.prepare('SELECT count(*) AS n FROM events WHERE hidden=0 AND withdrawn=0 AND starts_at>=? AND starts_at<?')
+    .get(tomorrow, nextMonday).n
   const date = new Intl.DateTimeFormat('ru', {
     timeZone: 'Europe/Moscow', weekday: 'short', day: 'numeric', month: 'long',
   }).format(midnight)
-  const rows = today.slice(0, 8).map(event => [
-    timeLabel(event.startsAt) + ' ' + (event.featured ? '★ ' : '') + event.title,
-    [event.payment, event.terms].filter(Boolean).join(' · '),
-  ].filter(Boolean).join('\n'))
+  const upcoming = today.length ? today.slice(0, 8) : db.prepare(
+    'SELECT detail FROM events WHERE hidden=0 AND withdrawn=0 AND starts_at>=? ORDER BY starts_at,id LIMIT 2'
+  ).all(tomorrow).map(row => normalizedEvent(JSON.parse(row.detail)))
+  const shortDate = new Intl.DateTimeFormat('ru', { timeZone:'Europe/Moscow', day:'numeric', month:'long' })
+  const escape = value => value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+  const rows = upcoming.map(publicEvent).map(event => {
+    const when = (today.length ? '' : shortDate.format(event.startsAt) + ' · ') + timeLabel(event.startsAt)
+    const url = escape(config.mini.href + '?startapp=event_' + event.id)
+    const title = '<a href="' + url + '">' + escape(event.title) + '</a>'
+    const terms = [event.payment, event.registration ? 'Нужна запись' : event.terms].filter(Boolean).join(' · ')
+    return [when + ' ' + (event.featured ? '★ ' : '') + title, escape(terms.slice(0, 180))].filter(Boolean).join('\n')
+  })
+  if (!today.length) {
+    if (rows.length) rows.unshift('<b>Ближайшие встречи</b>')
+    rows.unshift('На сегодня больше нет предстоящих встреч.')
+  }
   const footer = [
     today.length > rows.length ? 'Другие встречи сегодня — в календаре.' : '',
     later ? 'Встреч до конца недели после сегодня: ' + later : '',
     'Время московское.',
   ].filter(Boolean).join(' ')
-  await telegram('sendMessage', {
-    ...groupTarget(config.chat, config.digest),
-    text: ['Сегодня, ' + date, ...rows, footer].join('\n\n'),
-    reply_markup: { inline_keyboard: [[{ text: 'Открыть календарь', url: config.mini.href }]] },
-  })
-  db.prepare('INSERT INTO digests VALUES (?)').run(day)
+  const text = ['<b>📅 Встречи SoulHub · ' + date + '</b>', ...rows, footer].join('\n\n')
+  const params = {
+    text, parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+    reply_markup: { inline_keyboard: [[{ text: 'Открыть календарь', url: config.mini.href + '?startapp' }]] },
+  }
+  const body = JSON.stringify(params)
+  if (post?.body === body) return
+  if (post) {
+    await send('editMessageText', { chat_id: config.chat, message_id: post.message_id, ...params })
+    db.prepare('UPDATE digest_posts SET body=? WHERE day=?').run(body, day)
+    return
+  }
+  const message = await send('sendMessage', { ...groupTarget(config.chat, config.digest), ...params })
+  db.prepare('INSERT INTO digest_posts VALUES (?,?,?,?)').run(day, config.digest, message.message_id, body)
 }
 
 export async function runJobs(db, config) {

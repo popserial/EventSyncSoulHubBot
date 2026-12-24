@@ -7,6 +7,7 @@ import { dayStart, moscowDay, shiftDay } from './time.js'
 import { manualReply, sendManualReply } from './manual.js'
 import { enablePrivateMenu, syncCommandMenus } from './command-menu.js'
 import { initializeBindings, calendarAccess } from './bindings.js'
+import { paymentDetails, publicEvent } from './event-contacts.js'
 
 const port = Number(process.env.PORT || 3000)
 const env = process.env
@@ -95,7 +96,7 @@ function calendarFile(event) {
 }
 
 function sendCalendar(response, event, inline = false) {
-  return reply(response, 200, calendarFile(event), {
+  return reply(response, 200, calendarFile(publicEvent(event)), {
     'Content-Type': 'text/calendar; charset=utf-8',
     'Content-Disposition': (inline ? 'inline' : 'attachment') + '; filename="meeting.ics"',
     'Access-Control-Allow-Origin': 'https://web.telegram.org',
@@ -129,7 +130,7 @@ async function route(request, response) {
       'Content-Security-Policy': "default-src 'self'; script-src 'self' https://telegram.org; object-src 'none'; base-uri 'none'",
     })
   }
-  const eventRoute = path.match(/^\/api\/events\/(\d+)(?:\/(calendar|reminder)(?:\/(1440|60|10))?)?$/)
+  const eventRoute = path.match(/^\/api\/events\/(\d+)(?:\/(calendar|reminder|payment)(?:\/(1440|60|10))?)?$/)
   if (path !== '/api/events' && !eventRoute) return fail(response, 404, 'Страница не найдена.')
   if (request.method === 'GET' && eventRoute?.[2] === 'calendar' && url.searchParams.has('ticket')) {
     const ticket = /^(\d{13})\.([a-f0-9]{64})$/.exec(url.searchParams.get('ticket'))
@@ -149,7 +150,7 @@ async function route(request, response) {
   const { user, canDelete } = access
   if (path === '/api/events' && request.method === 'GET') {
     const today = moscowDay()
-    const events = listEvents(db, dayStart(shiftDay(today, -30)), Number.MAX_SAFE_INTEGER)
+    const events = listEvents(db, dayStart(shiftDay(today, -30)), Number.MAX_SAFE_INTEGER).map(publicEvent)
     for (const row of db.prepare('SELECT event_id,minutes FROM reminders WHERE user_id=? AND sent=0').all(user.id)) {
       const event = events.find(item => item.id === row.event_id)
       if (event) event.reminder = row.minutes
@@ -160,6 +161,10 @@ async function route(request, response) {
   const [, id, action, minutes] = eventRoute
   const event = getEvent(db, Number(id))
   if (!event) return fail(response, 404, 'Встреча не найдена.')
+  if (action === 'payment' && !minutes && request.method === 'GET') {
+    if (event.startsAt < dayStart(shiftDay(moscowDay(), -30))) return fail(response, 404, 'Встреча не найдена.')
+    return reply(response, 200, paymentDetails(event))
+  }
   if (action === 'calendar' && request.method === 'GET') {
     return sendCalendar(response, event)
   }
@@ -185,7 +190,7 @@ async function route(request, response) {
 
 function operation(request) {
   const path = request.url.split('?')[0]
-  return 'Mini App ' + request.method + ' ' + (/^\/api\/events(?:\/\d+(?:\/(?:calendar|reminder)(?:\/\d+)?)?)?$/.test(path) ? path : '/')
+  return 'Mini App ' + request.method + ' ' + (/^\/api\/events(?:\/\d+(?:\/(?:calendar|reminder|payment)(?:\/\d+)?)?)?$/.test(path) ? path : '/')
 }
 
 createServer((request, response) => {

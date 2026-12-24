@@ -236,7 +236,7 @@ function eventCard(event, searching) {
   const row = node('div', 'summary')
   const label = node('div')
   label.append(node('h2', '', event.title))
-  const subtitle = [formatLabels[event.format], event.payment, event.terms]
+  const subtitle = [formatLabels[event.format], event.payment, event.registration ? 'Нужна запись' : event.terms]
     .filter(Boolean).join(' · ')
   if (subtitle) label.append(node('p', 'muted', subtitle))
   const time = node('div', 'time', hm.format(event.startsAt))
@@ -437,6 +437,43 @@ async function setReminder(event, minutes, box) {
   notify(minutes ? 'Напоминание сохранено.' : 'Напоминание отменено.')
 }
 
+function paymentBox(event) {
+  const box = node('div', 'transfer')
+  const hint = 'Сверьте реквизиты с исходным анонсом перед переводом.'
+  async function load() {
+    box.replaceChildren(node('p', 'muted', 'Загружаем реквизиты…'))
+    try {
+      const details = await (await api('/' + event.id + '/payment')).json()
+      if (!details?.phone) {
+        box.replaceChildren(node('p', 'muted', 'Уточните реквизиты в исходном анонсе.'))
+        return
+      }
+      const number = node('strong', 'transfer-number', details.phone)
+      const copy = button('Скопировать', 'button outline', async () => {
+        try {
+          await navigator.clipboard.writeText(details.phone)
+          notify('Номер скопирован')
+        } catch {
+          const selection = window.getSelection()
+          selection.selectAllChildren(number)
+          if (!document.execCommand?.('copy')) notify('Удерживайте номер, чтобы скопировать его.')
+          else notify('Номер скопирован')
+        }
+      })
+      const row = node('div', 'transfer-row')
+      row.append(number, copy)
+      box.replaceChildren(node('p', '', 'Перевод по номеру телефона'), row)
+      if (details.bank) box.append(field('Банк:', details.bank))
+      if (details.recipient) box.append(field('Получатель:', details.recipient))
+      box.append(node('p', 'muted', hint))
+    } catch {
+      box.replaceChildren(button('Повторить загрузку реквизитов', 'text-link', load))
+    }
+  }
+  void load()
+  return box
+}
+
 function openEvent(event, focusReminder = false) {
   tg?.BackButton?.show()
   const details = node('article', event.featured ? 'details featured-details' : 'details')
@@ -450,7 +487,9 @@ function openEvent(event, focusReminder = false) {
   if (event.payment) meta.append(field('Оплата:', event.payment))
   if (event.durationMinutes) meta.append(field('Длительность:', event.durationMinutes + ' мин.'))
   if (event.terms) meta.append(field('Условия:', event.terms))
+  if (event.registration) meta.append(field('Запись:', 'В личные сообщения @' + event.registration))
   if (event.host) meta.append(field('Ведущий:', event.host))
+  if (event.hasPaymentDetails) meta.append(paymentBox(event))
   const description = event.description ?? event.text?.replace(/https?:\/\/[^\s]+/gi, '')
   details.append(meta, node('p', 'description', description))
   if (event.username && /^[\w]{1,32}$/.test(event.username)) {
@@ -474,6 +513,12 @@ function openEvent(event, focusReminder = false) {
     }
     reminder.append(choices)
     controls.append(reminder)
+  }
+  if (event.registration && event.startsAt > Date.now()) {
+    const url = new URL('https://t.me/' + event.registration)
+    url.searchParams.set('text', 'Здравствуйте! Хочу записаться на встречу «' + event.title + '» ' +
+      dayLabel.format(event.startsAt) + ' в ' + hm.format(event.startsAt) + ' МСК.')
+    controls.append(link('Написать для записи', 'button primary', url.href))
   }
   if (event.link) controls.append(link('Открыть ссылку встречи', 'button primary', event.link))
   controls.append(calendarMenu(event))

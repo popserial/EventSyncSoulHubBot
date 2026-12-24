@@ -108,6 +108,11 @@ h2 { font-size: clamp(17px, 4.5vw, 21px); letter-spacing: -.02em; line-height: 1
 .back { align-self: flex-start; min-height: 40px; padding: 0; }
 .meta p + p { margin-top: 6px; }
 .meta strong { color: #d7cdf8; }
+.transfer { border-top: 1px solid #ffffff30; margin-top: 14px; padding-top: 12px; }
+.transfer-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
+.transfer-number { font-size: 18px; font-variant-numeric: tabular-nums; -webkit-user-select: all; user-select: all; }
+.transfer-row button { padding-inline: 12px; }
+.transfer .muted { font-size: 13px; margin-top: 6px; }
 .description { white-space: pre-wrap; }
 .description:empty { display: none; }
 .source { font-size: 15px; }
