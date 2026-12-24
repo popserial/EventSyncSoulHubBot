@@ -5,6 +5,7 @@ import { capitalize, extractEvent, messageLinks, telegram, telegramProfile } fro
 import { moscowDay, dayStart, shiftDay, timeLabel } from './time.js'
 import { bindingCommand, bindingReply, deliverBindingReply, groupTarget, groupThread, isAdmin, supergroupLink } from './bindings.js'
 import { isAnnouncementCandidate } from './announcement-filter.js'
+import { probeTelegram } from './telegram-diagnostics.js'
 
 export function openCalendar(path = 'data/calendar.sqlite') {
   mkdirSync(dirname(path), { recursive: true })
@@ -161,15 +162,23 @@ const report = (task, error) => console.error(new Date().toISOString(), task + '
 
 export async function poll(db, config, { onPrivateMessage, sendPrivateReply }) {
   let offset = db.prepare("SELECT value FROM state WHERE key='offset'").get()?.value ?? 0
-  let interrupted = false
+  let failures = 0, successes = 0
+  const started = performance.now()
+  console.info(new Date().toISOString(), 'Telegram getUpdates · Node', process.version,
+    '· undici', process.versions.undici || 'unknown', '· ожидание 30с · лимит 40с')
   while (true) {
+    const attempt = performance.now()
+    let received = false
     try {
       const updates = await telegram('getUpdates', {
         offset, timeout: 30, allowed_updates: ['message', 'edited_message', 'callback_query'],
       }, 40_000)
-      if (interrupted) {
-        console.info(new Date().toISOString(), 'Telegram getUpdates · получение сообщений возобновлено')
-        interrupted = false
+      received = true
+      successes++
+      if (failures) {
+        console.info(new Date().toISOString(), 'Telegram getUpdates · получение сообщений возобновлено',
+          '· ошибок подряд:', failures, '· успешный запрос:', Math.round(performance.now() - attempt), 'мс')
+        failures = 0
       }
       for (const update of updates) {
         const topicCommand = bindingCommand(update.message, config)
@@ -209,9 +218,16 @@ export async function poll(db, config, { onPrivateMessage, sendPrivateReply }) {
         }
       }
     } catch (error) {
-      interrupted = true
-      report('Получение сообщений', error)
-      await pause(Math.max(3000, (error.retryAfter || 0) * 1000))
+      const delay = Math.max(3000, (error.retryAfter || 0) * 1000)
+      if (received) report('Обработка полученного обновления', error)
+      else {
+        failures++
+        console.error(new Date().toISOString(), error.message, '· подряд:', failures,
+          '· успешных опросов с запуска:', successes, '· работа:', Math.round((performance.now() - started) / 1000),
+          'с · повтор через', delay, 'мс')
+        if (error.networkFailure) probeTelegram()
+      }
+      await pause(delay)
     }
   }
 }

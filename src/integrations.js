@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { moscowDay, timeLabel, dayStart } from './time.js'
+import { tracedFetch, networkDetails } from './telegram-diagnostics.js'
 
 export class RemoteError extends Error {
   constructor(service, status, retryAfter) {
@@ -10,9 +11,10 @@ export class RemoteError extends Error {
 }
 
 export async function telegram(method, data, timeout = 12_000) {
+  const trace = { start: performance.now() }
   let response, payload
   try {
-    response = await fetch('https://api.telegram.org/bot' + process.env.TELEGRAM_BOT_TOKEN + '/' + method, {
+    response = await tracedFetch(trace, 'https://api.telegram.org/bot' + process.env.TELEGRAM_BOT_TOKEN + '/' + method, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
@@ -22,9 +24,9 @@ export async function telegram(method, data, timeout = 12_000) {
     if (typeof payload?.ok !== 'boolean') throw new SyntaxError()
   } catch (cause) {
     // Keep request URLs, credentials and response bodies out of the log.
-    const reason = cause.name === 'TimeoutError' ? 'таймаут ' + timeout + ' мс'
-      : cause instanceof SyntaxError ? 'неверный формат ответа' : cause.cause?.code || 'сбой сети'
+    const reason = networkDetails(trace, cause, response, timeout, method === 'getUpdates' && data.timeout)
     const error = new Error('Telegram ' + method + (response ? ' HTTP ' + response.status : '') + ' · ' + reason)
+    error.networkFailure = !response && !(cause instanceof SyntaxError)
     error.transient = !response || response.ok || response.status >= 500
     throw error
   }

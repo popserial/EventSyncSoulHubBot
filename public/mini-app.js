@@ -91,30 +91,119 @@ async function api(path = '', method = 'GET') {
   return response
 }
 
-function dateStrip() {
+function dateStrip(counts, offset = 0) {
   const strip = node('div', 'week')
+  const active = offsetDay(selected, offset)
   for (let i = 0; i < 7; i++) {
-    const day = offsetDay(week, i)
+    const day = offsetDay(week, i + offset)
     const date = dayDate(day)
-    const meetings = state.events.filter(event => dayFormat.format(event.startsAt) === day)
-    const featured = meetings.some(event => event.featured)
+    const { count, featured } = counts.get(day) ?? { count: 0, featured: false }
     const tile = button('', 'day', () => {
       selected = day
       query = ''
       renderList()
     })
     tile.classList.toggle('featured', featured)
-    tile.classList.toggle('current', day === selected)
-    tile.setAttribute('aria-pressed', String(day === selected))
-    tile.setAttribute('aria-label', dateLong.format(date) + ', встреч: ' + meetings.length)
+    tile.classList.toggle('current', day === active)
+    tile.setAttribute('aria-pressed', String(day === active))
+    tile.setAttribute('aria-label', dateLong.format(date) + ', встреч: ' + count)
     tile.append(
       node('span', '', capital(weekDay.format(date))),
       node('strong', '', dateShort.format(date).split(' ')[0]),
-      node('span', 'count', meetings.length ? (featured ? '★ ' : '• ') + meetings.length : '—'),
+      node('span', 'count', count ? (featured ? '★ ' : '• ') + count : '—'),
     )
     strip.append(tile)
   }
   return strip
+}
+
+function changeWeek(direction) {
+  selected = offsetDay(selected, direction * 7)
+  week = offsetDay(week, direction * 7)
+  renderList()
+}
+
+function weekSlider() {
+  const viewport = node('div', 'week-viewport')
+  const track = node('div', 'week-track')
+  const counts = new Map()
+  for (const event of state.events) {
+    const day = dayFormat.format(event.startsAt)
+    const entry = counts.get(day) ?? { count: 0, featured: false }
+    entry.count++
+    entry.featured ||= Boolean(event.featured)
+    counts.set(day, entry)
+  }
+  track.append(dateStrip(counts))
+  viewport.append(track)
+  let start, shift = 0, moving = false
+  const translate = x => 'translateX(' + x + 'px)'
+
+  function finish(cancelled) {
+    start = null
+    if (!shift) return
+    const width = viewport.clientWidth
+    const threshold = Math.max(50, width * 0.18)
+    const direction = cancelled || Math.abs(shift) < threshold ? 0 : -Math.sign(shift)
+    moving = true
+    const animation = track.animate([
+      { transform: translate(shift) }, { transform: translate(-direction * width) },
+    ], {
+      duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : direction ? 340 : 210,
+      easing: 'cubic-bezier(.22,.68,.28,1)', fill: 'forwards',
+    })
+    shift = 0
+    animation.onfinish = () => {
+      if (!viewport.isConnected) return
+      if (direction) changeWeek(direction)
+      else {
+        track.style.transform = ''
+        animation.cancel()
+        moving = false
+      }
+    }
+  }
+
+  viewport.addEventListener('touchstart', event => {
+    if (moving) return
+    if (event.touches.length !== 1) return finish(true)
+    start = event.touches[0]
+  }, { passive: true })
+  viewport.addEventListener('touchmove', event => {
+    if (!start) return
+    if (event.touches.length !== 1) return finish(true)
+    const dx = event.touches[0].clientX - start.clientX
+    const dy = event.touches[0].clientY - start.clientY
+    if (!shift) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < 10) return
+      if (Math.abs(dx) < Math.abs(dy) * 1.4) {
+        start = null
+        return
+      }
+    }
+    if (event.cancelable) event.preventDefault()
+    // Keep both neighbours out of the tab order until the week changes.
+    if (track.childElementCount === 1) {
+      for (const offset of [-7, 7]) {
+        const neighbour = dateStrip(counts, offset)
+        neighbour.inert = true
+        neighbour.classList.add(offset < 0 ? 'week-before' : 'week-after')
+        track.append(neighbour)
+      }
+    }
+    const limit = viewport.clientWidth * 0.9
+    shift = Math.max(-limit, Math.min(limit, dx * 0.8))
+    track.style.transform = translate(shift)
+  }, { passive: false })
+  viewport.addEventListener('touchend', event => {
+    if (shift && event.cancelable) event.preventDefault()
+    finish(false)
+  })
+  viewport.addEventListener('touchcancel', () => finish(true))
+  viewport.addEventListener('click', event => {
+    if (moving) event.stopPropagation()
+  }, true)
+  return viewport
 }
 
 function eventCard(event, searching) {
@@ -172,17 +261,9 @@ function renderList() {
   const calendar = node('nav', 'calendar')
   calendar.setAttribute('aria-label', 'Выбрать день')
   const navigation = node('div', 'navigation')
-  const previous = button('‹', 'arrow', () => {
-    selected = offsetDay(selected, -7)
-    week = offsetDay(week, -7)
-    renderList()
-  })
+  const previous = button('‹', 'arrow', () => changeWeek(-1))
   previous.setAttribute('aria-label', 'Предыдущая неделя')
-  const next = button('›', 'arrow', () => {
-    selected = offsetDay(selected, 7)
-    week = offsetDay(week, 7)
-    renderList()
-  })
+  const next = button('›', 'arrow', () => changeWeek(1))
   next.setAttribute('aria-label', 'Следующая неделя')
   navigation.append(node('strong', '', capital(month.format(dayDate(selected))).replace(/\s*г\.$/, '')),
     previous, button('Сегодня', 'today', () => {
@@ -191,7 +272,7 @@ function renderList() {
     query = ''
     renderList()
   }), next)
-  calendar.append(navigation, dateStrip())
+  calendar.append(navigation, weekSlider())
   const searchBox = node('div', 'search-box')
   searchBox.append(search)
   title.append(node('span', 'muted', 'Время МСК'))
