@@ -445,14 +445,17 @@ export async function sendDigest(db, config, send = telegram, now = Date.now(), 
   })
   if (!today.length) {
     if (rows.length) rows.unshift('<b>Ближайшие встречи</b>')
-    rows.unshift('На сегодня больше нет предстоящих встреч.')
+    const started = db.prepare(
+      'SELECT 1 FROM events WHERE hidden=0 AND withdrawn=0 AND starts_at>=? AND starts_at<? LIMIT 1'
+    ).get(midnight, now)
+    rows.unshift(started ? 'На сегодня других встреч не запланировано.' : 'На сегодня встреч пока нет.')
   }
   const footer = [
     today.length > rows.length ? 'Другие встречи сегодня — в календаре.' : '',
     later ? 'Встреч до конца недели после сегодня: ' + later : '',
-    'Время московское.',
+    upcoming.length ? 'Время московское.' : '',
   ].filter(Boolean).join(' ')
-  const text = ['<b>📅 Встречи SoulHub · ' + date + '</b>', ...rows, footer, holidays].join('\n\n')
+  const text = ['<b>📅 Встречи SoulHub · ' + date + '</b>', ...rows, footer, holidays].filter(Boolean).join('\n\n')
   const params = {
     text, parse_mode: 'HTML', link_preview_options: { is_disabled: true },
     reply_markup: { inline_keyboard: [[{ text: 'Открыть календарь', url: config.mini.href + '?startapp' }]] },
