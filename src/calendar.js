@@ -7,6 +7,7 @@ import { bindingCommand, bindingReply, deliverBindingReply, groupTarget, groupTh
 import { isAnnouncementCandidate } from './announcement-filter.js'
 import { probeTelegram } from './telegram-diagnostics.js'
 import { publicEvent, redactPhones } from './event-contacts.js'
+import { holidayBlock, liveHolidays } from './holidays.js'
 
 export function openCalendar(path = 'data/calendar.sqlite') {
   mkdirSync(dirname(path), { recursive: true })
@@ -41,6 +42,7 @@ export function openCalendar(path = 'data/calendar.sqlite') {
     CREATE TABLE IF NOT EXISTS topic_names (thread_id INTEGER PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS command_menus (scope TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS digests (day TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS digest_holidays (day TEXT PRIMARY KEY, html TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS digest_posts (day TEXT PRIMARY KEY, thread INTEGER, message_id INTEGER, body TEXT, published_at INTEGER);
     CREATE TABLE IF NOT EXISTS same_day_notices (
       event_id INTEGER PRIMARY KEY REFERENCES events(id), day TEXT NOT NULL, thread INTEGER NOT NULL,
@@ -411,7 +413,7 @@ async function sendReminder(db, config) {
   }
 }
 
-export async function sendDigest(db, config, send = telegram, now = Date.now()) {
+export async function sendDigest(db, config, send = telegram, now = Date.now(), sources = liveHolidays) {
   if (!config.digest) return
   const day = moscowDay(now)
   const midnight = dayStart(day)
@@ -419,6 +421,7 @@ export async function sendDigest(db, config, send = telegram, now = Date.now()) 
   const post = db.prepare('SELECT * FROM digest_posts WHERE day=?').get(day)
   if (post && post.thread !== config.digest) return
   if (!post && db.prepare('SELECT 1 FROM digests WHERE day=?').get(day)) return
+  const holidays = await holidayBlock(db, day, sources)
   const tomorrow = dayStart(shiftDay(day, 1))
   const today = listEvents(db, now, tomorrow)
   const weekday = (new Date(midnight + 3 * 3_600_000).getUTCDay() + 6) % 7
@@ -449,7 +452,7 @@ export async function sendDigest(db, config, send = telegram, now = Date.now()) 
     later ? 'Встреч до конца недели после сегодня: ' + later : '',
     'Время московское.',
   ].filter(Boolean).join(' ')
-  const text = ['<b>📅 Встречи SoulHub · ' + date + '</b>', ...rows, footer].join('\n\n')
+  const text = ['<b>📅 Встречи SoulHub · ' + date + '</b>', ...rows, footer, holidays].join('\n\n')
   const params = {
     text, parse_mode: 'HTML', link_preview_options: { is_disabled: true },
     reply_markup: { inline_keyboard: [[{ text: 'Открыть календарь', url: config.mini.href + '?startapp' }]] },

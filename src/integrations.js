@@ -128,6 +128,13 @@ host — имя явно указанного ведущего, если это 
 export async function extractEvent(job) {
   const date = new Date(job.posted_at)
   const links = JSON.parse(job.links)
+  const result = await groqJson(schema, {
+    publishedMsk: moscowDay(date) + ' ' + timeLabel(date), authorName: job.author || '', text: redactPhones(job.text), links,
+  }, 3000, 50_000)
+  return validateExtraction(result, links, job)
+}
+
+export async function groqJson(system, input, maxTokens, timeout) {
   const model = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-20b'
   const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
@@ -137,17 +144,15 @@ export async function extractEvent(job) {
     },
     body: JSON.stringify({
       model,
-      max_completion_tokens: 3000,
+      max_completion_tokens: maxTokens,
       ...(model === 'openai/gpt-oss-20b' || model === 'openai/gpt-oss-120b' ? { reasoning_effort: 'low' } : {}),
       messages: [
-        { role: 'system', content: schema },
-        { role: 'user', content: JSON.stringify({
-          publishedMsk: moscowDay(date) + ' ' + timeLabel(date), authorName: job.author || '', text: redactPhones(job.text), links,
-        }) },
+        { role: 'system', content: system },
+        { role: 'user', content: JSON.stringify(input) },
       ],
       response_format: { type: 'json_object' },
     }),
-    signal: AbortSignal.timeout(50_000),
+    signal: AbortSignal.timeout(timeout),
   })
   const remaining = response.headers.get('x-ratelimit-remaining-requests')
   const limit = response.headers.get('x-ratelimit-limit-requests')
@@ -163,7 +168,7 @@ export async function extractEvent(job) {
   const choice = result.choices?.[0]
   if (choice?.finish_reason === 'length') throw new Error('Ответ Groq превысил лимит токенов')
   if (typeof choice?.message?.content !== 'string') throw new Error('Groq не вернул текст ответа')
-  return validateExtraction(JSON.parse(choice.message.content), links, job)
+  return JSON.parse(choice.message.content)
 }
 
 const withoutUrls = (value, max) => typeof value === 'string'
