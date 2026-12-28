@@ -52,6 +52,7 @@ const files = {
   '/': ['text/html; charset=utf-8', 'index.html'],
   '/mini-app.js': ['text/javascript; charset=utf-8', 'mini-app.js'],
   '/style.css': ['text/css; charset=utf-8', 'style.css'],
+  '/175-logo.png': ['image/png', '175-logo.png'],
 }
 const assets = new Map(Object.entries(files).map(([path, [type, name]]) =>
   [path, [type, readFileSync(new URL('../public/' + name, import.meta.url))]]))

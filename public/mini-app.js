@@ -541,6 +541,17 @@ function openEvent(event, focusReminder = false) {
   }
 }
 
+const footer = node('footer', 'contact-footer')
+const contact = link('', 'contact-logo', 'https://t.me/Contact175bot')
+const logo = node('img')
+logo.src = '/175-logo.png'
+logo.alt = '175 — связаться с разработчиком в Telegram'
+logo.width = 1335
+logo.height = 187
+contact.append(logo)
+footer.append(contact)
+app.after(footer)
+
 tg?.BackButton?.onClick(renderList)
 try {
   state = await (await api()).json()

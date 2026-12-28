@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import Database from 'better-sqlite3'
-import { capitalize, extractEvent, messageLinks, telegram, telegramProfile } from './integrations.js'
+import { capitalize, extractEvent, formatLabels, messageLinks, telegram, telegramProfile } from './integrations.js'
 import { moscowDay, dayStart, shiftDay, timeLabel } from './time.js'
 import { bindingCommand, bindingReply, deliverBindingReply, groupTarget, groupThread, isAdmin, supergroupLink } from './bindings.js'
 import { isAnnouncementCandidate } from './announcement-filter.js'
@@ -41,11 +41,20 @@ export function openCalendar(path = 'data/calendar.sqlite') {
     CREATE TABLE IF NOT EXISTS topic_names (thread_id INTEGER PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS command_menus (scope TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS digests (day TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS digest_posts (day TEXT PRIMARY KEY, thread INTEGER, message_id INTEGER, body TEXT);
+    CREATE TABLE IF NOT EXISTS digest_posts (day TEXT PRIMARY KEY, thread INTEGER, message_id INTEGER, body TEXT, published_at INTEGER);
+    CREATE TABLE IF NOT EXISTS same_day_notices (
+      event_id INTEGER PRIMARY KEY REFERENCES events(id), day TEXT NOT NULL, thread INTEGER NOT NULL,
+      message_id INTEGER, body TEXT
+    );
+    CREATE INDEX IF NOT EXISTS notices_by_day ON same_day_notices(day, thread);
     CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
   `)
   if (!db.pragma('table_info(parse_requests)').some(column => column.name === 'source')) {
     db.exec('ALTER TABLE parse_requests ADD COLUMN source TEXT')
+  }
+  if (!db.pragma('table_info(digest_posts)').some(column => column.name === 'published_at')) {
+    db.exec('ALTER TABLE digest_posts ADD COLUMN published_at INTEGER')
+    db.prepare('UPDATE digest_posts SET published_at=? WHERE day=?').run(Date.now(), moscowDay())
   }
   return db
 }
@@ -80,6 +89,13 @@ export function saveEvent(db, event, sourceId = null) {
     .get(sourceId, event.startsAt, '').id
   db.prepare('UPDATE events SET starts_at=?, detail=?, withdrawn=0 WHERE id=?')
     .run(event.startsAt, JSON.stringify({ ...normalizedEvent(event), id }), id)
+  // Only a new event can enter the queue. An edit or a restart cannot enqueue it again.
+  if (event.id == null) {
+    db.prepare(`INSERT INTO same_day_notices (event_id, day, thread)
+      SELECT ?, day, thread FROM digest_posts WHERE day=? AND published_at IS NOT NULL
+      AND (? IS NULL OR EXISTS (SELECT 1 FROM jobs WHERE id=? AND posted_at >= published_at))`)
+      .run(id, moscowDay(event.startsAt), sourceId, sourceId)
+  }
   return id
 }
 
@@ -446,8 +462,60 @@ export async function sendDigest(db, config, send = telegram, now = Date.now()) 
     return
   }
   const message = await send('sendMessage', { ...groupTarget(config.chat, config.digest), ...params })
-  db.prepare('INSERT INTO digest_posts VALUES (?,?,?,?)').run(day, config.digest, message.message_id, body)
+  db.prepare('INSERT INTO digest_posts (day,thread,message_id,body,published_at) VALUES (?,?,?,?,?)')
+    .run(day, config.digest, message.message_id, body, message.date ? message.date * 1000 : now)
 }
+
+export async function sendSameDayNotice(db, config, send = telegram, now = Date.now()) {
+  if (!config.digest) return
+  const day = moscowDay(now)
+  const rows = db.prepare(`SELECT n.*, e.hidden, e.withdrawn, e.detail FROM same_day_notices n
+    JOIN events e ON e.id=n.event_id WHERE n.day=? AND n.thread=?
+    ORDER BY n.message_id IS NOT NULL, e.starts_at, n.event_id`).all(day, config.digest)
+  for (const row of rows) {
+    const event = publicEvent(normalizedEvent(JSON.parse(row.detail)))
+    const removed = row.hidden || row.withdrawn
+    const moved = moscowDay(event.startsAt) !== day
+    if (!row.message_id && (removed || moved || event.startsAt <= now)) continue
+    const title = (event.featured ? '★ ' : '') + event.title
+    const info = [timeLabel(event.startsAt) + ' МСК', formatLabels[event.format],
+      event.durationMinutes && event.durationMinutes + ' мин'].filter(Boolean).join(' · ')
+    const terms = [event.payment, event.registration ? 'Нужна запись' : event.terms].filter(Boolean).join(' · ')
+    const text = removed ? 'Встреча снята с расписания\n\n' + title
+      : moved ? 'Дата встречи изменилась\n\n' + title + '\n' + dateLabelForNotice(event.startsAt) + ' · ' + info
+      : ['🆕 Новая встреча сегодня!', title, info, terms].filter(Boolean).join('\n\n')
+    const params = {
+      text, link_preview_options: { is_disabled: true },
+      reply_markup: { inline_keyboard: [[{
+        text: removed ? 'Открыть календарь' : 'Подробнее о встрече',
+        url: config.mini.href + (removed ? '?startapp' : '?startapp=event_' + event.id),
+      }]] },
+    }
+    const body = JSON.stringify(params)
+    if (row.body === body) continue
+    let messageId = row.message_id
+    if (messageId) {
+      try {
+        await send('editMessageText', { chat_id: config.chat, message_id: messageId, ...params })
+      } catch (error) {
+        // A moderator may have removed the post. Never recreate it or block later edits.
+        if (error.status !== 400) throw error
+        report('Не удалось изменить уведомление ' + messageId, error)
+      }
+    } else {
+      const message = await send('sendMessage', { ...groupTarget(config.chat, row.thread), ...params })
+      messageId = message.message_id
+    }
+    db.prepare('UPDATE same_day_notices SET message_id=?, body=? WHERE event_id=?')
+      .run(messageId, body, row.event_id)
+    // Pace bursts when several meetings are added together.
+    return
+  }
+}
+
+const dateLabelForNotice = timestamp => new Intl.DateTimeFormat('ru', {
+  timeZone: 'Europe/Moscow', day: 'numeric', month: 'long', year: 'numeric',
+}).format(timestamp)
 
 export async function runJobs(db, config) {
   // A slow LLM request must not delay Telegram reminders or the digest.
@@ -470,5 +538,6 @@ export async function runJobs(db, config) {
     }),
     repeat('Напоминания', 1000, () => sendReminder(db, config)),
     repeat('Дайджест', 30_000, () => sendDigest(db, config)),
+    repeat('Анонс на сегодня', 10_000, () => sendSameDayNotice(db, config)),
   ])
 }
