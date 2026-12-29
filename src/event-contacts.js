@@ -45,5 +45,8 @@ export function publicEvent(event) {
   if (result.hasPaymentDetails && /донат/iu.test(result.payment || '') && !/\d/.test(result.payment)) {
     result.payment = /свободный|добровольный|по желанию/iu.test(result.payment) ? 'Донат по желанию' : 'Донат'
   }
+  result.summaryTerms = [result.payment, result.registration ? 'Нужна запись' : result.terms]
+    .filter(value => value && !/донат|пожертвован|donation|добровольн\w*[а-яё]* взнос/iu.test(value))
+    .join(' · ')
   return result
 }

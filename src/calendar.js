@@ -7,7 +7,7 @@ import { bindingCommand, bindingReply, deliverBindingReply, groupTarget, groupTh
 import { isAnnouncementCandidate } from './announcement-filter.js'
 import { probeTelegram } from './telegram-diagnostics.js'
 import { publicEvent, redactPhones } from './event-contacts.js'
-import { holidayBlock, liveHolidays } from './holidays.js'
+import { holidayBlock, warnJokeStock } from './holidays.js'
 
 export function openCalendar(path = 'data/calendar.sqlite') {
   mkdirSync(dirname(path), { recursive: true })
@@ -43,6 +43,9 @@ export function openCalendar(path = 'data/calendar.sqlite') {
     CREATE TABLE IF NOT EXISTS command_menus (scope TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS digests (day TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS digest_holidays (day TEXT PRIMARY KEY, html TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS joke_alerts (
+      recipient INTEGER, marker TEXT, stage INTEGER, PRIMARY KEY(recipient, marker, stage)
+    );
     CREATE TABLE IF NOT EXISTS digest_posts (day TEXT PRIMARY KEY, thread INTEGER, message_id INTEGER, body TEXT, published_at INTEGER);
     CREATE TABLE IF NOT EXISTS same_day_notices (
       event_id INTEGER PRIMARY KEY REFERENCES events(id), day TEXT NOT NULL, thread INTEGER NOT NULL,
@@ -413,7 +416,7 @@ async function sendReminder(db, config) {
   }
 }
 
-export async function sendDigest(db, config, send = telegram, now = Date.now(), sources = liveHolidays) {
+export async function sendDigest(db, config, send = telegram, now = Date.now()) {
   if (!config.digest) return
   const day = moscowDay(now)
   const midnight = dayStart(day)
@@ -421,7 +424,7 @@ export async function sendDigest(db, config, send = telegram, now = Date.now(), 
   const post = db.prepare('SELECT * FROM digest_posts WHERE day=?').get(day)
   if (post && post.thread !== config.digest) return
   if (!post && db.prepare('SELECT 1 FROM digests WHERE day=?').get(day)) return
-  const holidays = await holidayBlock(db, day, sources)
+  const holidays = holidayBlock(db, day)
   const tomorrow = dayStart(shiftDay(day, 1))
   const today = listEvents(db, now, tomorrow)
   const weekday = (new Date(midnight + 3 * 3_600_000).getUTCDay() + 6) % 7
@@ -440,8 +443,7 @@ export async function sendDigest(db, config, send = telegram, now = Date.now(), 
     const when = (today.length ? '' : shortDate.format(event.startsAt) + ' · ') + timeLabel(event.startsAt)
     const url = escape(config.mini.href + '?startapp=event_' + event.id)
     const title = '<a href="' + url + '">' + escape(event.title) + '</a>'
-    const terms = [event.payment, event.registration ? 'Нужна запись' : event.terms].filter(Boolean).join(' · ')
-    return [when + ' ' + (event.featured ? '★ ' : '') + title, escape(terms.slice(0, 180))].filter(Boolean).join('\n')
+    return [when + ' ' + (event.featured ? '★ ' : '') + title, escape(event.summaryTerms.slice(0, 180))].filter(Boolean).join('\n')
   })
   if (!today.length) {
     if (rows.length) rows.unshift('<b>Ближайшие встречи</b>')
@@ -450,11 +452,13 @@ export async function sendDigest(db, config, send = telegram, now = Date.now(), 
     ).get(midnight, now)
     rows.unshift(started ? 'На сегодня других встреч не запланировано.' : 'На сегодня встреч пока нет.')
   }
+  const form = new Intl.PluralRules('ru').select(later)
+  const noun = form === 'one' ? 'встреча' : form === 'few' ? 'встречи' : 'встреч'
   const footer = [
     today.length > rows.length ? 'Другие встречи сегодня — в календаре.' : '',
-    later ? 'Встреч до конца недели после сегодня: ' + later : '',
+    later ? 'На оставшиеся дни недели — ' + later + ' ' + noun + '.' : '',
     upcoming.length ? 'Время московское.' : '',
-  ].filter(Boolean).join(' ')
+  ].filter(Boolean).join('\n')
   const text = ['<b>📅 Встречи SoulHub · ' + date + '</b>', ...rows, footer, holidays].filter(Boolean).join('\n\n')
   const params = {
     text, parse_mode: 'HTML', link_preview_options: { is_disabled: true },
@@ -486,10 +490,9 @@ export async function sendSameDayNotice(db, config, send = telegram, now = Date.
     const title = (event.featured ? '★ ' : '') + event.title
     const info = [timeLabel(event.startsAt) + ' МСК', formatLabels[event.format],
       event.durationMinutes && event.durationMinutes + ' мин'].filter(Boolean).join(' · ')
-    const terms = [event.payment, event.registration ? 'Нужна запись' : event.terms].filter(Boolean).join(' · ')
     const text = removed ? 'Встреча снята с расписания\n\n' + title
       : moved ? 'Дата встречи изменилась\n\n' + title + '\n' + dateLabelForNotice(event.startsAt) + ' · ' + info
-      : ['🆕 Новая встреча сегодня!', title, info, terms].filter(Boolean).join('\n\n')
+      : ['🆕 Новая встреча сегодня!', title, info, event.summaryTerms].filter(Boolean).join('\n\n')
     const params = {
       text, link_preview_options: { is_disabled: true },
       reply_markup: { inline_keyboard: [[{
@@ -544,6 +547,7 @@ export async function runJobs(db, config) {
     }),
     repeat('Напоминания', 1000, () => sendReminder(db, config)),
     repeat('Дайджест', 30_000, () => sendDigest(db, config)),
+    repeat('Запас шуток', 3_600_000, () => warnJokeStock(db, config, telegram)),
     repeat('Анонс на сегодня', 10_000, () => sendSameDayNotice(db, config)),
   ])
 }

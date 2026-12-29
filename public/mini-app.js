@@ -236,7 +236,7 @@ function eventCard(event, searching) {
   const row = node('div', 'summary')
   const label = node('div')
   label.append(node('h2', '', event.title))
-  const subtitle = [formatLabels[event.format], event.payment, event.registration ? 'Нужна запись' : event.terms]
+  const subtitle = [formatLabels[event.format], event.summaryTerms]
     .filter(Boolean).join(' · ')
   if (subtitle) label.append(node('p', 'muted', subtitle))
   const time = node('div', 'time', hm.format(event.startsAt))
